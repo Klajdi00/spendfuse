@@ -237,6 +237,11 @@ same way with chain id 8453 and real USDC — start with a small float.
 ## Connect an agent over MCP
 
 The MCP server (`src/mcp.ts`) is a thin stdio bridge to the running guard.
+It runs from your SpendFuse checkout (run `npm install` there once), so use
+the **full path** to `src/mcp.ts` where you cloned the repository: MCP
+clients start the server from their own working directory, so a relative
+path won't do. On Windows use forward slashes or doubled backslashes (for
+example `C:\\tools\\spendfuse\\src\\mcp.ts`).
 
 **Claude Code** (`.mcp.json` in the project or `claude mcp add`):
 
@@ -245,7 +250,7 @@ The MCP server (`src/mcp.ts`) is a thin stdio bridge to the running guard.
   "mcpServers": {
     "spendfuse": {
       "command": "npx",
-      "args": ["tsx", "C:/Users/klajd/projets/spendfuse/src/mcp.ts"],
+      "args": ["tsx", "/absolute/path/to/spendfuse/src/mcp.ts"],
       "env": {
         "FUSE_URL": "http://127.0.0.1:3300",
         "FUSE_AGENT_TOKEN": "dev-agent-token"
@@ -260,7 +265,7 @@ The MCP server (`src/mcp.ts`) is a thin stdio bridge to the running guard.
 ```toml
 [mcp_servers.spendfuse]
 command = "npx"
-args = ["tsx", "C:/Users/klajd/projets/spendfuse/src/mcp.ts"]
+args = ["tsx", "/absolute/path/to/spendfuse/src/mcp.ts"]
 env = { FUSE_URL = "http://127.0.0.1:3300", FUSE_AGENT_TOKEN = "dev-agent-token" }
 ```
 
