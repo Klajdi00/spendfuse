@@ -57,7 +57,7 @@ export type LedgerEvent =
        */
       counted?: boolean;
     }
-  | { type: "approval_approved"; id: string; at: string }
+  | { type: "approval_approved"; id: string; at: string; txHash?: string }
   | { type: "approval_denied"; id: string; at: string }
   | { type: "approval_expired"; id: string; at: string }
   | { type: "kill_switch"; at: string; on: boolean; by: string };

@@ -222,15 +222,23 @@ export function createGuardServer(config: Config): GuardServer {
       requireRole(req, config, ["admin"]);
       const id = decodeURIComponent(approvalMatch[1]);
       const body = await readJson(req);
-      const decision =
+      const fields =
         body && typeof body === "object" && !Array.isArray(body)
-          ? (body as Record<string, unknown>).decision
-          : undefined;
+          ? (body as Record<string, unknown>)
+          : {};
+      const decision = fields.decision;
       if (decision !== "approve" && decision !== "deny") {
         throw new GuardError(
           "invalid_request",
           'decision must be "approve" or "deny".',
         );
+      }
+      // { decision: "approve", txHash } : the human already signed
+      // SpendVault.ownerPay in their own wallet; the guard verifies the
+      // transaction on-chain instead of holding an owner key.
+      if (decision === "approve" && fields.txHash !== undefined) {
+        sendJson(res, 200, await engine.approveWithTxHash(id, fields.txHash));
+        return;
       }
       sendJson(res, 200, await engine.decide(id, decision));
       return;

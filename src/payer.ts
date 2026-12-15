@@ -20,6 +20,7 @@ import {
   http,
   type Hex,
   keccak256,
+  parseEventLogs,
   stringToHex,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -73,6 +74,16 @@ export interface Payer {
    * the owner key (SpendVault.ownerPay); an EOA pays the same way as pay().
    */
   payApproved?(instruction: PaymentInstruction): Promise<PaymentResult>;
+  /**
+   * Vault mode: checks that an on-chain transaction is the owner's payment
+   * for this request (a SpendVault Paid event with byOwner=true, this
+   * recipient, amount and request id). Used when the human approved with
+   * their own wallet and handed the guard the transaction hash.
+   */
+  verifyApprovedTx?(
+    instruction: { requestId: string; to: string; amount: bigint },
+    txHash: string,
+  ): Promise<{ ok: true } | { ok: false; reason: string }>;
   /** Signs an EIP-3009 transferWithAuthorization for an x402 exact payment. */
   signX402(request: X402SignRequest): Promise<X402Signed>;
 }
@@ -370,6 +381,69 @@ export class VaultPayer implements Payer {
       );
     }
     return { txHash: hash, simulated: false };
+  }
+
+  async verifyApprovedTx(
+    { requestId, to, amount }: { requestId: string; to: string; amount: bigint },
+    txHash: string,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+      return { ok: false, reason: "That is not a transaction hash." };
+    }
+    let receipt;
+    try {
+      receipt = await this.publicClient.waitForTransactionReceipt({
+        hash: txHash as Hex,
+        timeout: 60_000,
+      });
+    } catch {
+      return {
+        ok: false,
+        reason:
+          "That transaction was not found on-chain (yet). Wait a moment and try again.",
+      };
+    }
+    if (receipt.status !== "success") {
+      return { ok: false, reason: "That transaction reverted on-chain; nothing was paid." };
+    }
+    if (receipt.to?.toLowerCase() !== this.vaultAddress.toLowerCase()) {
+      return { ok: false, reason: "That transaction did not call the SpendVault contract." };
+    }
+    const ref = keccak256(stringToHex(requestId));
+    let match: unknown;
+    try {
+      const paid = parseEventLogs({
+        abi: SPEND_VAULT_ABI,
+        eventName: "Paid",
+        logs: receipt.logs,
+      });
+      match = paid.find((log) => {
+        const args = log.args as unknown as {
+          byOwner?: boolean;
+          to?: string;
+          amount?: bigint;
+          ref?: string;
+        };
+        return (
+          log.address.toLowerCase() === this.vaultAddress.toLowerCase() &&
+          args.byOwner === true &&
+          typeof args.to === "string" &&
+          args.to.toLowerCase() === to.toLowerCase() &&
+          args.amount === amount &&
+          args.ref === ref
+        );
+      });
+    } catch {
+      match = undefined;
+    }
+    if (!match) {
+      return {
+        ok: false,
+        reason:
+          "That transaction does not contain the owner's payment for this request (no matching SpendVault Paid event with byOwner=true). Nothing was recorded.",
+      };
+    }
+    return { ok: true };
   }
 
   async signX402(): Promise<X402Signed> {

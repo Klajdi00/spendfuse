@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Config } from "../src/config.ts";
 import { createGuardServer } from "../src/http.ts";
-import { SimulationPayer } from "../src/payer.ts";
+import { type Payer, SimulationPayer } from "../src/payer.ts";
 import { parsePolicy } from "../src/policy.ts";
 
 const ME = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
@@ -298,6 +298,59 @@ describe("payment flow over HTTP", () => {
     });
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ status: "settled", agent: "console" });
+  });
+
+  it("accepts a wallet-signed approval when the payer verifies the transaction", async () => {
+    const GOOD_TX = `0x${"ab".repeat(32)}`;
+    const seen: string[] = [];
+    const vaultPayer: Payer = {
+      mode: "live",
+      rail: "vault",
+      network: "Base Sepolia",
+      vaultAddress: "0x9999999999999999999999999999999999999999",
+      ownerConfigured: false,
+      pay: async () => ({ txHash: `0x${"cd".repeat(32)}`, simulated: false }),
+      signX402: async () => {
+        throw new Error("x402 is not available in vault mode");
+      },
+      verifyApprovedTx: async (_instruction, txHash) => {
+        seen.push(txHash);
+        return txHash === GOOD_TX
+          ? { ok: true }
+          : { ok: false, reason: "That transaction does not contain the owner's payment for this request." };
+      },
+    };
+    const app = await start({ payer: vaultPayer, live: true });
+
+    const pending = await app.call("/api/payments", {
+      method: "POST",
+      token: AGENT,
+      body: { to: ME, amount: "3", reason: "needs the owner's wallet" },
+    });
+    expect(pending.body.status).toBe("pending");
+    expect(pending.body.ownerPayData).toMatch(/^0x[0-9a-f]+$/);
+    const status = await app.call("/api/status", { token: AGENT });
+    expect(status.body.vaultOwnerKey).toBe(false);
+    expect(status.body.vaultAddress).toBe("0x9999999999999999999999999999999999999999");
+
+    const bad = await app.call(`/api/admin/approvals/${pending.body.id}`, {
+      method: "POST",
+      token: ADMIN,
+      body: { decision: "approve", txHash: `0x${"ef".repeat(32)}` },
+    });
+    expect(bad.status).toBe(422);
+    expect(bad.body.error).toBe("tx_not_verified");
+    expect((await app.call(`/api/payments/${pending.body.id}`, { token: AGENT })).body.status).toBe("pending");
+
+    const good = await app.call(`/api/admin/approvals/${pending.body.id}`, {
+      method: "POST",
+      token: ADMIN,
+      body: { decision: "approve", txHash: GOOD_TX },
+    });
+    expect(good.status).toBe(200);
+    expect(good.body).toMatchObject({ status: "settled", txHash: GOOD_TX, simulated: false });
+    expect(seen).toEqual([`0x${"ef".repeat(32)}`, GOOD_TX]);
+    expect((await app.call("/api/status", { token: ADMIN })).body.spentToday).toBe("3");
   });
 
   it("the ledger endpoint returns the verifiable chain", async () => {

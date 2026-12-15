@@ -250,7 +250,9 @@ async function main() {
 
   // ---------------------------------------------------------- part B ----
   // The real SpendFuse guard in vault mode, over HTTP.
-  console.log("\nB. SpendFuse guard in vault mode (operator key + owner key, live chain)");
+  console.log(
+    "\nB. SpendFuse guard in vault mode (operator key in the guard; the owner signs approvals in their wallet)",
+  );
   const policy = {
     asset: { symbol: "USDC", address: usdc, decimals: 6, chainId: 84532, network: "base-sepolia (local anvil)", explorerTx: "" },
     perTransactionMax: "5",
@@ -278,7 +280,8 @@ async function main() {
         FUSE_HOST: "127.0.0.1",
         FUSE_RPC_URL: RPC,
         FUSE_PRIVATE_KEY: KEYS.operator,
-        FUSE_VAULT_OWNER_KEY: KEYS.owner,
+        // No FUSE_VAULT_OWNER_KEY: approvals above the line are signed by
+        // the owner's wallet and verified on-chain by the guard.
         FUSE_VAULT_ADDRESS: vaultB,
         FUSE_AGENT_TOKEN: AGENT_TOKEN,
         FUSE_ADMIN_TOKEN: ADMIN_TOKEN,
@@ -334,15 +337,31 @@ async function main() {
 
   const status0 = await api("/api/status", { token: ADMIN_TOKEN });
   check("guard is live in vault mode", status0.body.mode === "live" && status0.body.vaultAddress?.toLowerCase() === vaultB.toLowerCase(), `mode=${status0.body.mode}, vault=${status0.body.vaultAddress}`);
+  check("the guard holds no owner key (vaultOwnerKey false)", status0.body.vaultOwnerKey === false, `vaultOwnerKey=${status0.body.vaultOwnerKey}`);
 
   const balanceBefore = await recipientBalance();
   let res = await pay("1", "vault live: automatic");
   check("automatic payment 1 USDC settled through the operator key", res.body.status === "settled" && /^0x[0-9a-f]{64}$/i.test(res.body.txHash ?? "") && res.body.simulated === false, `tx ${res.body.txHash?.slice(0, 14)}…`);
   check("chain shows 1 USDC spent", (await spentOnChain()) === 1_000_000n, `${await spentOnChain()}`);
 
-  res = await pay("3", "vault live: above approval line");
-  const pendingId = res.body.id;
-  check("payment 3 USDC above the approval line waits as pending", res.body.status === "pending", `id ${pendingId}`);
+  // The human's wallet signs SpendVault.ownerPay with the calldata the guard
+  // prepared, and hands the transaction hash back to the guard.
+  const sendOwnerPay = async (data) => {
+    const hash = await owner.sendTransaction({ to: vaultB, data });
+    const receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: 30_000 });
+    if (receipt.status !== "success") throw new Error(`ownerPay reverted: ${hash}`);
+    return hash;
+  };
+  const approve = (id, body) =>
+    api(`/api/admin/approvals/${id}`, { method: "POST", token: ADMIN_TOKEN, body });
+
+  res = await pay("3", "vault live: pending A (no owner key)");
+  const pendingA = res.body;
+  check("payment 3 USDC above the approval line waits as pending", pendingA.status === "pending", `id ${pendingA.id}`);
+  check("pending request carries ownerPay calldata for the owner's wallet", /^0x[0-9a-f]+$/i.test(pendingA.ownerPayData ?? ""), (pendingA.ownerPayData ?? "").slice(0, 18) + "…");
+  res = await pay("3", "vault live: pending B (wallet approval)");
+  const pendingB = res.body;
+  check("a second pending request fits the daily budget (1 + 3 + 3 <= 8)", pendingB.status === "pending", `id ${pendingB.id}`);
   check("no on-chain spend while pending", (await spentOnChain()) === 1_000_000n, `${await spentOnChain()}`);
 
   // On-chain pause by the owner (not through the guard): even a payment the
@@ -353,14 +372,31 @@ async function main() {
   check("nothing spent on-chain while paused", (await spentOnChain()) === 1_000_000n, `${await spentOnChain()}`);
   await call(owner, vaultB, vaultAbi, "setPaused", [false]);
 
-  res = await api(`/api/admin/approvals/${pendingId}`, { method: "POST", token: ADMIN_TOKEN, body: { decision: "approve" } });
-  check("admin approval pays 3 USDC through the owner key (ownerPay)", res.body.status === "settled" && res.body.simulated === false, `tx ${res.body.txHash?.slice(0, 14)}…`);
+  // Without an owner key in the guard and without a wallet signature, an
+  // approval cannot pay: refused with a clear message, budget released.
+  res = await approve(pendingA.id, { decision: "approve" });
+  check("approving with the guard key is refused when no owner key is configured", res.body.status === "failed" && /no owner key is configured/.test(res.body.denyMessage ?? ""), res.body.denyMessage);
+  check("nothing paid on-chain for the refused approval", (await spentOnChain()) === 1_000_000n, `${await spentOnChain()}`);
+
+  const hashB = await sendOwnerPay(pendingB.ownerPayData);
+  res = await approve(pendingB.id, { decision: "approve", txHash: hashB });
+  check("wallet-signed approval verified on-chain and recorded as settled", res.body.status === "settled" && res.body.txHash === hashB && res.body.simulated === false, res.body.status === "settled" ? `tx ${hashB.slice(0, 14)}…` : `HTTP ${res.status} ${res.body.error ?? ""}: ${res.body.message ?? res.body.denyMessage ?? JSON.stringify(res.body).slice(0, 160)}`);
   check("chain shows 4 USDC spent", (await spentOnChain()) === 4_000_000n, `${await spentOnChain()}`);
 
-  res = await pay("2", "vault live: 2 USDC at the approval line");
-  check("payment 2 USDC settled automatically (daily total 6)", res.body.status === "settled", `tx ${res.body.txHash?.slice(0, 14)}…`);
-  res = await pay("2", "vault live: another 2 USDC");
-  check("another 2 USDC settled automatically (daily total reaches 8)", res.body.status === "settled", `tx ${res.body.txHash?.slice(0, 14)}…`);
+  // A different transaction cannot be passed off as this request's payment.
+  res = await pay("3", "vault live: pending C (wrong then right tx)");
+  const pendingC = res.body;
+  check("third pending request created (4 + 3 <= 8)", pendingC.status === "pending", `id ${pendingC.id}`);
+  const wrong = await approve(pendingC.id, { decision: "approve", txHash: hashB });
+  check("the guard refuses a transaction that is not this request's payment", wrong.status === 422 && wrong.body.error === "tx_not_verified" && /does not contain the owner's payment/.test(wrong.body.message ?? ""), `${wrong.status} ${wrong.body.error}`);
+  check("the request stays pending and nothing extra was spent", (await api(`/api/payments/${pendingC.id}`)).body.status === "pending" && (await spentOnChain()) === 4_000_000n, `chain spent ${await spentOnChain()}`);
+  const hashC = await sendOwnerPay(pendingC.ownerPayData);
+  res = await approve(pendingC.id, { decision: "approve", txHash: hashC });
+  check("the right wallet transaction is verified and recorded", res.body.status === "settled" && res.body.txHash === hashC, res.body.status === "settled" ? `tx ${hashC.slice(0, 14)}…` : `HTTP ${res.status} ${res.body.error ?? ""}: ${res.body.message ?? res.body.denyMessage ?? JSON.stringify(res.body).slice(0, 160)}`);
+  check("chain shows 7 USDC spent", (await spentOnChain()) === 7_000_000n, `${await spentOnChain()}`);
+
+  res = await pay("1", "vault live: last 1 USDC of the day");
+  check("operator payment 1 USDC settled automatically (daily total reaches 8)", res.body.status === "settled", `tx ${res.body.txHash?.slice(0, 14)}…`);
   check("chain shows 8 USDC spent", (await spentOnChain()) === 8_000_000n, `${await spentOnChain()}`);
 
   res = await pay("0.5", "vault live: over daily cap");

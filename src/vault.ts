@@ -70,6 +70,17 @@ export const SPEND_VAULT_ABI = [
     inputs: [],
     outputs: [{ type: "uint256" }],
   },
+  {
+    type: "event",
+    name: "Paid",
+    inputs: [
+      { name: "to", type: "address", indexed: true },
+      { name: "amount", type: "uint256", indexed: false },
+      { name: "day", type: "uint256", indexed: true },
+      { name: "byOwner", type: "bool", indexed: false },
+      { name: "ref", type: "bytes32", indexed: true },
+    ],
+  },
   { type: "error", name: "NotOwner", inputs: [] },
   { type: "error", name: "NotOperator", inputs: [] },
   { type: "error", name: "ZeroAddress", inputs: [] },

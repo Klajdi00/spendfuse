@@ -439,6 +439,14 @@
           const li = document.createElement("li");
           li.className = "request";
           li.dataset.id = p.id;
+          const actions = [];
+          if (s.vaultAddress && p.ownerPayData) {
+            actions.push('<button class="btn btn-approve btn-sm" type="button" data-action="wallet-approve" data-id="' + esc(p.id) + '">Approve &amp; sign in wallet</button>');
+            if (s.vaultOwnerKey) actions.push('<button class="btn btn-sm" type="button" data-action="approve" data-id="' + esc(p.id) + '">Approve with guard key</button>');
+          } else {
+            actions.push('<button class="btn btn-approve btn-sm" type="button" data-action="approve" data-id="' + esc(p.id) + '">Approve and pay</button>');
+          }
+          actions.push('<button class="btn btn-deny btn-sm" type="button" data-action="deny" data-id="' + esc(p.id) + '">Deny</button>');
           li.innerHTML =
             '<div class="request-top">' +
               '<div><div class="request-amount">' + esc(p.amount) + ' <small>' + esc(p.asset) + '</small></div>' +
@@ -447,10 +455,10 @@
             "</div>" +
             (p.reason ? '<p class="request-reason">' + esc(p.reason) + "</p>" : "") +
             '<p class="request-to" style="margin: 6px 0 0">to ' + esc(p.to) + "</p>" +
-            '<div class="request-actions">' +
-              '<button class="btn btn-approve btn-sm" type="button" data-action="approve" data-id="' + esc(p.id) + '">Approve and pay</button>' +
-              '<button class="btn btn-deny btn-sm" type="button" data-action="deny" data-id="' + esc(p.id) + '">Deny</button>' +
-            "</div>";
+            (s.vaultAddress && p.ownerPayData
+              ? '<p class="request-meta" style="margin: 6px 0 0">Signed by the vault owner\'s wallet (SpendVault.ownerPay). The guard never holds the owner key.</p>'
+              : "") +
+            '<div class="request-actions">' + actions.join("") + "</div>";
           list.appendChild(li);
         }
 
@@ -518,6 +526,76 @@
         showGate("");
       });
 
+      const CHAIN_PARAMS = {
+        8453: {
+          chainId: "0x2105",
+          chainName: "Base",
+          rpcUrls: ["https://mainnet.base.org"],
+          nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+          blockExplorerUrls: ["https://basescan.org"],
+        },
+        84532: {
+          chainId: "0x14a34",
+          chainName: "Base Sepolia",
+          rpcUrls: ["https://sepolia.base.org"],
+          nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+          blockExplorerUrls: ["https://sepolia.basescan.org"],
+        },
+      };
+
+      // Vault mode: the owner's own wallet signs SpendVault.ownerPay for this
+      // request (exact calldata comes from the guard), then the guard checks
+      // the transaction on-chain. No owner key lives in the guard.
+      async function walletApprove(id) {
+        const p = state && state.pending ? state.pending.find((x) => x.id === id) : null;
+        if (!p || !p.ownerPayData) throw new Error("This request cannot be signed in a wallet.");
+        const provider = window.ethereum;
+        if (!provider) {
+          throw new Error("No wallet found in this browser. Open the console in MetaMask, Rabby or another wallet browser to sign the payment.");
+        }
+        let accounts;
+        try {
+          accounts = await provider.request({ method: "eth_requestAccounts" });
+        } catch (error) {
+          if (error && error.code === 4001) throw new Error("You cancelled the request in your wallet. Nothing was changed.");
+          throw new Error("Your wallet didn't connect. Unlock it and try again.");
+        }
+        const account = Array.isArray(accounts) ? accounts[0] : null;
+        if (!account) throw new Error("No account is connected in your wallet.");
+        const chainId = Number(state.asset.chainId);
+        const wantHex = "0x" + chainId.toString(16);
+        const current = await provider.request({ method: "eth_chainId" });
+        if (String(current).toLowerCase() !== wantHex) {
+          try {
+            await provider.request({ method: "wallet_switchEthereumChain", params: [{ chainId: wantHex }] });
+          } catch (error) {
+            if (error && error.code === 4902 && CHAIN_PARAMS[chainId]) {
+              await provider.request({ method: "wallet_addEthereumChain", params: [CHAIN_PARAMS[chainId]] });
+            } else if (error && error.code === 4001) {
+              throw new Error("You cancelled the network switch. Nothing was changed.");
+            } else {
+              throw new Error("Switch your wallet to chain " + chainId + " to sign this payment. Nothing was changed.");
+            }
+          }
+        }
+        let hash;
+        try {
+          hash = await provider.request({
+            method: "eth_sendTransaction",
+            params: [{ from: account, to: state.vaultAddress, data: p.ownerPayData }],
+          });
+        } catch (error) {
+          if (error && error.code === 4001) throw new Error("You cancelled the transaction in your wallet. Nothing was changed.");
+          throw new Error("The wallet could not send the payment" + (error && error.message ? ": " + error.message : "."));
+        }
+        if (!hash) throw new Error("The wallet did not return a transaction hash.");
+        flash("Transaction sent. The guard is checking it on-chain…", "");
+        return api("/api/admin/approvals/" + encodeURIComponent(id), {
+          method: "POST",
+          body: JSON.stringify({ decision: "approve", txHash: hash }),
+        });
+      }
+
       $("pending-list").addEventListener("click", async (event) => {
         const button = event.target.closest("button[data-action]");
         if (!button || busy) return;
@@ -526,11 +604,16 @@
         busy = true;
         button.disabled = true;
         try {
-          const res = await api("/api/admin/approvals/" + encodeURIComponent(id), {
-            method: "POST",
-            body: JSON.stringify({ decision: action === "approve" ? "approve" : "deny" }),
-          });
-          if (res.status === "settled") flash("Approved and paid ✓" + (res.simulated ? " (simulated)" : ""), "ok");
+          let res;
+          if (action === "wallet-approve") {
+            res = await walletApprove(id);
+          } else {
+            res = await api("/api/admin/approvals/" + encodeURIComponent(id), {
+              method: "POST",
+              body: JSON.stringify({ decision: action === "approve" ? "approve" : "deny" }),
+            });
+          }
+          if (res.status === "settled") flash("Approved and paid ✓" + (res.simulated ? " (simulated)" : " (verified on-chain)"), "ok");
           else if (res.status === "failed") flash("Approved, but the payment failed: " + (res.denyMessage || "unknown error"), "err");
           else if (res.status === "denied") flash("Denied. The agent gets a clear no.", "ok");
         } catch (error) {

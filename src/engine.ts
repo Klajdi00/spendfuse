@@ -9,6 +9,7 @@
 //   with an EIP-3009 authorization (exact scheme) and fetches the result.
 
 import { dirname, join } from "node:path";
+import { encodeFunctionData, keccak256, stringToHex } from "viem";
 import {
   appendEvents,
   type LedgerEvent,
@@ -49,6 +50,7 @@ import {
   type X402Requirement,
   type X402Target,
 } from "./x402.ts";
+import { SPEND_VAULT_ABI } from "./vault.ts";
 import {
   type HttpResult,
   readX402Response,
@@ -74,6 +76,11 @@ export interface RequestView {
   rail: Rail;
   /** For an x402 request: the URL the agent asked for. */
   url: string | null;
+  /**
+   * Vault mode only: a pending direct payment carries the exact calldata of
+   * SpendVault.ownerPay(to, amount, ref) for the owner's wallet to sign.
+   */
+  ownerPayData: string | null;
   to: string;
   amount: string;
   asset: string;
@@ -120,6 +127,8 @@ export interface StatusView {
   allowHosts: string[];
   /** Set in vault mode: the SpendVault contract holding the funds (limits enforced on-chain). */
   vaultAddress: string | null;
+  /** Vault mode: true when the guard itself holds an owner key (demo convenience). */
+  vaultOwnerKey: boolean | null;
   ledger: { entries: number; verified: boolean; brokenAt: number | null };
   pending: RequestView[];
   recent: RequestView[];
@@ -298,11 +307,26 @@ export class GuardEngine {
   private view(record: RequestRecord): RequestView {
     const status: ViewStatus =
       record.status === "requested" ? "pending" : record.status;
+    const ownerPayData =
+      this.payer.rail === "vault" &&
+      record.rail === "transfer" &&
+      record.status === "pending"
+        ? encodeFunctionData({
+            abi: SPEND_VAULT_ABI,
+            functionName: "ownerPay",
+            args: [
+              record.to as `0x${string}`,
+              record.amount,
+              keccak256(stringToHex(record.id)),
+            ],
+          })
+        : null;
     return {
       id: record.id,
       status,
       rail: record.rail,
       url: record.url,
+      ownerPayData,
       to: record.to,
       amount: formatAmount(record.amount, this.policy.asset.decimals),
       asset: this.policy.asset.symbol,
@@ -932,6 +956,77 @@ export class GuardEngine {
     });
   }
 
+  /**
+   * A person approved a pending vault payment with their own wallet: the
+   * SpendVault.ownerPay transaction is already on-chain and its hash is
+   * handed to the guard. The guard checks the chain (a Paid event from the
+   * vault, byOwner=true, this recipient, amount and request id) before
+   * recording it. The owner's key never touches the guard.
+   */
+  async approveWithTxHash(id: string, txHash: unknown): Promise<RequestView> {
+    if (typeof txHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+      throw new GuardError(
+        "invalid_request",
+        "txHash must be a 0x-prefixed 32-byte transaction hash.",
+        400,
+      );
+    }
+    if (!this.payer.verifyApprovedTx) {
+      throw new GuardError(
+        "not_supported",
+        "This guard does not accept wallet-signed approvals (vault mode only).",
+        400,
+      );
+    }
+    const verify = this.payer.verifyApprovedTx.bind(this.payer);
+    const snapshot = await this.lock(() => {
+      const state = this.load(this.now().toISOString());
+      return state.requests.get(id) ?? null;
+    });
+    if (!snapshot) {
+      throw new GuardError("not_found", `No payment request with id ${id}.`, 404);
+    }
+    if (snapshot.status !== "pending") {
+      throw new GuardError(
+        "not_pending",
+        `This request is already ${snapshot.status}; there is nothing to decide.`,
+        409,
+      );
+    }
+    if (snapshot.rail !== "transfer") {
+      throw new GuardError(
+        "not_supported",
+        "Only direct vault payments can be approved with a wallet transaction.",
+        400,
+      );
+    }
+    const verdict = await verify(
+      { requestId: id, to: snapshot.to, amount: snapshot.amount },
+      txHash,
+    );
+    if (!verdict.ok) throw new GuardError("tx_not_verified", verdict.reason, 422);
+    return this.lock(async () => {
+      const at = this.now().toISOString();
+      const state = this.load(at);
+      const current = state.requests.get(id);
+      if (!current) {
+        throw new GuardError("not_found", `No payment request with id ${id}.`, 404);
+      }
+      if (current.status !== "pending") {
+        throw new GuardError(
+          "not_pending",
+          `This request is already ${current.status}; there is nothing to decide.`,
+          409,
+        );
+      }
+      appendEvents(this.ledgerFile, [
+        { type: "approval_approved", id, at, txHash },
+        { type: "payment_settled", id, at, txHash, simulated: false },
+      ]);
+      return this.viewOf(this.load(this.now().toISOString()), id);
+    });
+  }
+
   /** The kill switch: frozen means no payment is signed until turned off. */
   async setFreeze(on: boolean, by = "admin"): Promise<StatusView> {
     return this.lock(() => {
@@ -1002,6 +1097,10 @@ export class GuardEngine {
       denyRecipients: [...this.policy.denyRecipients],
       allowHosts: [...this.policy.allowHosts],
       vaultAddress: this.payer.vaultAddress ?? null,
+      vaultOwnerKey:
+        this.payer.rail === "vault"
+          ? (this.payer.ownerConfigured ?? false)
+          : null,
       ledger: {
         entries: entries.length,
         verified: verify.ok,

@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { encodeFunctionData, keccak256, stringToHex } from "viem";
 import { afterEach, describe, expect, it } from "vitest";
 import { GuardEngine, GuardError } from "../src/engine.ts";
+import { SPEND_VAULT_ABI } from "../src/vault.ts";
 import { readLedger, verifyLedger } from "../src/ledger.ts";
 import { type Payer, SimulationPayer } from "../src/payer.ts";
 import { parsePolicy, type Policy } from "../src/policy.ts";
@@ -286,6 +289,167 @@ describe("idempotency and validation", () => {
     expect(long.reason).toHaveLength(280);
     // Nothing was appended for the refused calls.
     expect((await engine.status()).ledger.entries).toBe(2);
+  });
+});
+
+describe("vault mode: wallet-signed owner approvals (no owner key in the guard)", () => {
+  const VAULT = "0x9999999999999999999999999999999999999999";
+  const GOOD_TX = `0x${"ab".repeat(32)}`;
+  const WRONG_TX = `0x${"ef".repeat(32)}`;
+
+  function vaultPayer(over: Partial<Payer> = {}) {
+    const verified: Array<{ requestId: string; to: string; amount: bigint; txHash: string }> = [];
+    const payer: Payer = {
+      mode: "live",
+      rail: "vault",
+      network: "Base Sepolia",
+      vaultAddress: VAULT,
+      ownerConfigured: false,
+      pay: async ({ requestId, to, amount }) => ({
+        txHash: `0x${createHash("sha256").update(`pay:${requestId}:${to}:${amount}`).digest("hex")}`,
+        simulated: false,
+      }),
+      payApproved: async () => {
+        throw new Error(
+          "This payment needs the owner's approval on-chain, but no owner key is configured on the guard (FUSE_VAULT_OWNER_KEY). Have the owner call SpendVault.ownerPay directly. Nothing was paid.",
+        );
+      },
+      signX402: async () => {
+        throw new Error("x402 is not available in vault mode");
+      },
+      verifyApprovedTx: async (instruction, txHash) => {
+        verified.push({ ...instruction, txHash });
+        return txHash === WRONG_TX
+          ? {
+              ok: false,
+              reason:
+                "That transaction does not contain the owner's payment for this request (no matching SpendVault Paid event with byOwner=true). Nothing was recorded.",
+            }
+          : { ok: true };
+      },
+      ...over,
+    };
+    return { payer, verified };
+  }
+
+  it("shows the vault, no owner key, and the exact ownerPay calldata on a pending request", async () => {
+    const { payer } = vaultPayer();
+    const { engine } = setup({ payer });
+    const pending = await ask(engine, "3", { id: "approve-me" });
+    expect(pending.status).toBe("pending");
+    expect(pending.ownerPayData).toBe(
+      encodeFunctionData({
+        abi: SPEND_VAULT_ABI,
+        functionName: "ownerPay",
+        args: [ME as `0x${string}`, 3_000_000n, keccak256(stringToHex("approve-me"))],
+      }),
+    );
+    const status = await engine.status();
+    expect(status.vaultAddress).toBe(VAULT);
+    expect(status.vaultOwnerKey).toBe(false);
+
+    // A settled request and a plain simulation witness carry no calldata.
+    const { engine: sim } = setup();
+    const simPending = await ask(sim, "3");
+    expect(simPending.ownerPayData).toBeNull();
+    expect((await sim.status()).vaultOwnerKey).toBeNull();
+    expect((await sim.status()).vaultAddress).toBeNull();
+  });
+
+  it("records a wallet-signed approval once the transaction is verified on-chain", async () => {
+    const { payer, verified } = vaultPayer();
+    const { engine, ledgerFile } = setup({ payer });
+    const pending = await ask(engine, "3", { id: "wallet-1" });
+    const settled = await engine.approveWithTxHash(pending.id, GOOD_TX);
+    expect(settled).toMatchObject({
+      status: "settled",
+      txHash: GOOD_TX,
+      simulated: false,
+      denyReason: null,
+    });
+    expect(settled.ownerPayData).toBeNull();
+    expect(verified).toEqual([
+      { requestId: pending.id, to: ME, amount: 3_000_000n, txHash: GOOD_TX },
+    ]);
+
+    const status = await engine.status();
+    expect(status.spentToday).toBe("3");
+    expect(status.pendingCount).toBe(0);
+    const events = readLedger(ledgerFile).map((e) => e.event);
+    expect(events.map((e) => e.type)).toEqual([
+      "payment_requested",
+      "payment_pending",
+      "approval_approved",
+      "payment_settled",
+    ]);
+    expect(events[2]).toMatchObject({ type: "approval_approved", txHash: GOOD_TX });
+    expect(events[3]).toMatchObject({ type: "payment_settled", txHash: GOOD_TX, simulated: false });
+    expect(verifyLedger(readLedger(ledgerFile)).ok).toBe(true);
+
+    await expect(engine.approveWithTxHash(pending.id, GOOD_TX)).rejects.toMatchObject({
+      code: "not_pending",
+      status: 409,
+    });
+  });
+
+  it("refuses a transaction that is not this request's payment, and keeps the request pending", async () => {
+    const { payer, verified } = vaultPayer();
+    const { engine } = setup({ payer });
+    const pending = await ask(engine, "3");
+    await expect(engine.approveWithTxHash(pending.id, WRONG_TX)).rejects.toMatchObject({
+      code: "tx_not_verified",
+      status: 422,
+    });
+    expect((await engine.getRequest(pending.id))?.status).toBe("pending");
+    expect(verified).toHaveLength(1);
+    expect((await engine.status()).spentToday).toBe("0");
+    // The right transaction still works afterwards.
+    expect((await engine.approveWithTxHash(pending.id, GOOD_TX)).status).toBe("settled");
+  });
+
+  it("records an already-mined owner payment even if the guard's kill switch is on", async () => {
+    const { payer } = vaultPayer();
+    const { engine } = setup({ payer });
+    const pending = await ask(engine, "3");
+    await engine.setFreeze(true);
+    // approve() (guard-signed) is blocked while frozen, but a mined wallet
+    // payment is a fact on-chain and is recorded as settled.
+    await expect(engine.decide(pending.id, "approve")).rejects.toMatchObject({ code: "frozen" });
+    expect((await engine.approveWithTxHash(pending.id, GOOD_TX)).status).toBe("settled");
+    expect((await engine.status()).spentToday).toBe("3");
+  });
+
+  it("validates the hash, the request and the mode", async () => {
+    const { payer } = vaultPayer();
+    const { engine } = setup({ payer });
+    const pending = await ask(engine, "3");
+    await expect(engine.approveWithTxHash(pending.id, "0x1234")).rejects.toMatchObject({
+      code: "invalid_request",
+      status: 400,
+    });
+    await expect(engine.approveWithTxHash(pending.id, 42)).rejects.toMatchObject({
+      code: "invalid_request",
+      status: 400,
+    });
+    await expect(engine.approveWithTxHash("nope", GOOD_TX)).rejects.toMatchObject({
+      code: "not_found",
+      status: 404,
+    });
+    const { engine: eoa } = setup();
+    const p2 = await ask(eoa, "3");
+    await expect(eoa.approveWithTxHash(p2.id, GOOD_TX)).rejects.toMatchObject({
+      code: "not_supported",
+      status: 400,
+    });
+  });
+
+  it("without a payer-side verifier nothing is recorded", async () => {
+    const { engine } = setup({ payer: vaultPayer({ verifyApprovedTx: undefined }).payer });
+    const pending = await ask(engine, "3");
+    await expect(engine.approveWithTxHash(pending.id, GOOD_TX)).rejects.toMatchObject({
+      code: "not_supported",
+      status: 400,
+    });
   });
 });
 
