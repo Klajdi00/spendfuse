@@ -8,6 +8,13 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { DenyReason } from "./policy.ts";
 
+/** What the guard fetched for an x402 payment, kept so it can be retried or completed after approval. */
+export interface X402RequestMeta {
+  url: string;
+  method: "GET" | "POST";
+  body?: string;
+}
+
 export type LedgerEvent =
   | {
       type: "payment_requested";
@@ -17,6 +24,8 @@ export type LedgerEvent =
       to: string;
       amount: string;
       reason: string;
+      /** Present for an x402 (HTTP 402) payment: the resource that was asked for. */
+      x402?: X402RequestMeta;
     }
   | {
       type: "payment_denied";
@@ -30,10 +39,24 @@ export type LedgerEvent =
       type: "payment_settled";
       id: string;
       at: string;
-      txHash: string;
+      /** null only when an x402 server sent no settlement transaction (still paid). */
+      txHash: string | null;
       simulated: boolean;
+      /** The amount actually paid, when it differs from the amount asked (x402 price drop). */
+      amount?: string;
     }
-  | { type: "payment_failed"; id: string; at: string; error: string }
+  | {
+      type: "payment_failed";
+      id: string;
+      at: string;
+      error: string;
+      /**
+       * True when the money may have moved anyway (an x402 request failed
+       * after its payment authorization was sent): it then counts against
+       * the daily cap, to be safe.
+       */
+      counted?: boolean;
+    }
   | { type: "approval_approved"; id: string; at: string }
   | { type: "approval_denied"; id: string; at: string }
   | { type: "approval_expired"; id: string; at: string }

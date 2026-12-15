@@ -119,6 +119,50 @@ server.registerTool(
 );
 
 server.registerTool(
+  "fetch_paid_url",
+  {
+    title: "Fetch an x402 URL through the guard",
+    description:
+      "Ask the SpendFuse guard to fetch a URL that may require an x402 payment (HTTP 402 with stablecoin, paid per call). Free URLs are returned untouched (payment is null). For a paid URL the guard reads the x402 challenge and applies the same policy as any payment: hard caps, allowlist, kill switch, and a person's approval above the approval line. When settled, the resource's answer is in http.status, http.contentType and http.body. When pending, tell the user to approve it in the SpendFuse console, then call x402_result with the payment id to collect the answer. When denied or failed, payment.denyMessage says why in plain words. Pass request_id to retry safely.",
+    inputSchema: {
+      url: z.string().describe("The full https:// URL to fetch (http://localhost is allowed for local tests)."),
+      method: z.enum(["GET", "POST"]).optional().describe('HTTP method; default "GET".'),
+      body: z
+        .string()
+        .optional()
+        .describe('For POST: the JSON request body as text (64 KB at most).'),
+      reason: z.string().optional().describe("Why the agent wants this resource; shown to the approver."),
+      request_id: z
+        .string()
+        .optional()
+        .describe("Your own id for this fetch (1-64 letters, digits, hyphens or underscores). Retrying with the same id never pays twice."),
+    },
+  },
+  async ({ url, method, body, reason, request_id }) => {
+    const result = await call("POST", "/api/x402/fetch", {
+      url,
+      method,
+      body,
+      reason,
+      id: request_id,
+    });
+    return reply(result);
+  },
+);
+
+server.registerTool(
+  "x402_result",
+  {
+    title: "Collect an x402 result",
+    description:
+      "Get a payment request and, once it is settled, the stored answer of the x402 resource (http.status, http.contentType, http.body). Use it after fetch_paid_url answered pending and a person approved it.",
+    inputSchema: { id: z.string().describe("The payment request id from fetch_paid_url.") },
+  },
+  async ({ id }) =>
+    reply(await call("GET", `/api/x402/result/${encodeURIComponent(id)}`)),
+);
+
+server.registerTool(
   "guard_status",
   {
     title: "Guard status",

@@ -185,6 +185,38 @@ export function createGuardServer(config: Config): GuardServer {
       sendJson(res, 200, view);
       return;
     }
+    if (method === "POST" && path === "/api/x402/fetch") {
+      const role = requireRole(req, config, ["agent", "admin"]);
+      const body = await readJson(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        throw new GuardError("invalid_request", "Send a JSON object with url.");
+      }
+      const input = body as Record<string, unknown>;
+      const result = await engine.requestX402({
+        url: input.url,
+        method: input.method,
+        body: input.body,
+        id: input.id,
+        reason: input.reason,
+        agent: role === "admin" ? "console" : "agent",
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+    const x402ResultMatch = /^\/api\/x402\/result\/([^/]+)$/.exec(path);
+    if (method === "GET" && x402ResultMatch) {
+      requireRole(req, config, ["agent", "admin"]);
+      const id = decodeURIComponent(x402ResultMatch[1]);
+      const view = await engine.getRequest(id);
+      if (!view || view.rail !== "x402") {
+        throw new GuardError("not_found", `No x402 request with id ${id}.`, 404);
+      }
+      sendJson(res, 200, {
+        payment: view,
+        http: view.status === "settled" ? engine.getX402Response(id) : null,
+      });
+      return;
+    }
     const approvalMatch = /^\/api\/admin\/approvals\/([^/]+)$/.exec(path);
     if (method === "POST" && approvalMatch) {
       requireRole(req, config, ["admin"]);

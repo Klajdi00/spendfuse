@@ -2,7 +2,13 @@
 // payer. Every operation takes the lock, replays the ledger, expires stale
 // approval requests, applies the policy, writes the outcome and only then
 // moves money. One process, one ledger file, no hidden state.
+//
+// Two rails use the same policy, approvals, caps, kill switch and ledger:
+// - transfer: a direct ERC-20 transfer to a wallet address;
+// - x402: the agent asks for a URL that answers HTTP 402; the guard pays
+//   with an EIP-3009 authorization (exact scheme) and fetches the result.
 
+import { dirname, join } from "node:path";
 import {
   appendEvents,
   type LedgerEvent,
@@ -10,10 +16,16 @@ import {
   readLedger,
   type VerifyResult,
   verifyLedger,
+  type X402RequestMeta,
 } from "./ledger.ts";
 import { formatAmount, parseAmount } from "./money.ts";
 import type { Payer } from "./payer.ts";
-import { evaluatePayment, isAddress, type Policy } from "./policy.ts";
+import {
+  type Decision,
+  evaluatePayment,
+  isAddress,
+  type Policy,
+} from "./policy.ts";
 import {
   dayOf,
   expiredPending,
@@ -24,6 +36,24 @@ import {
   spentOn,
   type ViewStatus,
 } from "./state.ts";
+import {
+  buildPaymentPayload,
+  describeRequirements,
+  encodeBase64Json,
+  type Eip3009Domain,
+  parseChallenge,
+  parseSettlementResponse,
+  pickX402Requirement,
+  transactionHashOf,
+  type X402Challenge,
+  type X402Requirement,
+  type X402Target,
+} from "./x402.ts";
+import {
+  type HttpResult,
+  readX402Response,
+  saveX402Response,
+} from "./x402-store.ts";
 
 export class GuardError extends Error {
   readonly code: string;
@@ -36,9 +66,14 @@ export class GuardError extends Error {
   }
 }
 
+export type Rail = "transfer" | "x402";
+
 export interface RequestView {
   id: string;
   status: ViewStatus;
+  rail: Rail;
+  /** For an x402 request: the URL the agent asked for. */
+  url: string | null;
   to: string;
   amount: string;
   asset: string;
@@ -82,6 +117,7 @@ export interface StatusView {
   pendingCount: number;
   allowRecipients: string[];
   denyRecipients: string[];
+  allowHosts: string[];
   ledger: { entries: number; verified: boolean; brokenAt: number | null };
   pending: RequestView[];
   recent: RequestView[];
@@ -92,6 +128,8 @@ export interface EngineOptions {
   policy: Policy;
   payer: Payer;
   now?: () => Date;
+  /** Where x402 results are kept. Default: a folder beside the ledger. */
+  x402Dir?: string;
 }
 
 export interface PaymentInput {
@@ -103,13 +141,120 @@ export interface PaymentInput {
   agent: string;
 }
 
+export interface X402FetchInput {
+  url: unknown;
+  method?: unknown;
+  body?: unknown;
+  id?: unknown;
+  reason?: unknown;
+  agent: string;
+}
+
+export interface X402FetchResult {
+  /** null when the resource answered without asking for payment. */
+  payment: RequestView | null;
+  /** The resource's answer: always for an immediate success or a free resource; null while pending or after a failure. */
+  http: HttpResult | null;
+}
+
 const REQUEST_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_RESOURCE_BODY_CHARS = 200_000;
+const MAX_REQUEST_BODY_CHARS = 64_000;
+const RESOURCE_TIMEOUT_MS = 20_000;
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function parseX402Target(input: X402FetchInput): X402Target {
+  if (typeof input.url !== "string") {
+    throw new GuardError("invalid_request", "url must be a string.");
+  }
+  const raw = input.url.trim();
+  if (raw.length === 0 || raw.length > 2048) {
+    throw new GuardError("invalid_request", "url must be 1 to 2048 characters.");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new GuardError(
+      "invalid_request",
+      "url must be a full http(s) URL, for example https://api.example.com/data.",
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new GuardError("invalid_request", "url must not carry a user name or password.");
+  }
+  const local = parsed.protocol === "http:" && LOCAL_HOSTS.has(parsed.hostname.toLowerCase());
+  if (parsed.protocol !== "https:" && !local) {
+    throw new GuardError("invalid_request", "url must use https:// (http:// is allowed only for localhost).");
+  }
+  const methodRaw =
+    input.method === undefined || input.method === null || input.method === ""
+      ? "GET"
+      : input.method;
+  if (methodRaw !== "GET" && methodRaw !== "POST") {
+    throw new GuardError("invalid_request", 'method must be "GET" or "POST".');
+  }
+  let body: string | undefined;
+  if (input.body !== undefined && input.body !== null) {
+    body = typeof input.body === "string" ? input.body : JSON.stringify(input.body);
+    if (body.length > MAX_REQUEST_BODY_CHARS) {
+      throw new GuardError("invalid_request", "body is too large (64 KB at most).");
+    }
+  }
+  if (methodRaw === "GET" && body !== undefined && body.length > 0) {
+    throw new GuardError("invalid_request", "A GET request cannot have a body; use POST.");
+  }
+  return {
+    url: parsed.toString(),
+    method: methodRaw,
+    ...(methodRaw === "POST" && body !== undefined ? { body } : {}),
+  };
+}
+
+interface FetchedResponse {
+  status: number;
+  url: string;
+  headers: Headers;
+  text: string;
+  contentType: string | null;
+  truncated: boolean;
+}
+
+type FetchOutcome = { ok: true; response: FetchedResponse } | { ok: false; message: string };
+
+function toHttpResult(response: FetchedResponse): HttpResult {
+  return {
+    status: response.status,
+    contentType: response.contentType,
+    body: response.text,
+    truncated: response.truncated,
+  };
+}
+
+/** An x402 payment that stopped: `counted` when the money may have moved anyway. */
+class X402PaymentError extends Error {
+  readonly counted: boolean;
+  constructor(message: string, counted: boolean) {
+    super(message);
+    this.name = "X402PaymentError";
+    this.counted = counted;
+  }
+}
 
 export class GuardEngine {
   private readonly ledgerFile: string;
   private readonly policy: Policy;
   private readonly payer: Payer;
   private readonly now: () => Date;
+  private readonly x402Dir: string;
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(options: EngineOptions) {
@@ -117,6 +262,7 @@ export class GuardEngine {
     this.policy = options.policy;
     this.payer = options.payer;
     this.now = options.now ?? (() => new Date());
+    this.x402Dir = options.x402Dir ?? join(dirname(options.ledgerFile), "x402-responses");
   }
 
   /** One operation at a time, so two requests can never both pass a cap. */
@@ -153,6 +299,8 @@ export class GuardEngine {
     return {
       id: record.id,
       status,
+      rail: record.rail,
+      url: record.url,
       to: record.to,
       amount: formatAmount(record.amount, this.policy.asset.decimals),
       asset: this.policy.asset.symbol,
@@ -201,18 +349,20 @@ export class GuardEngine {
           id,
           at: this.now().toISOString(),
           error: message.slice(0, 400),
+          counted: false,
         },
       ]);
     }
   }
 
   /**
-   * An agent asks to pay. Answers at once with the outcome: settled, waiting
-   * for a person to approve, or denied with the rule that said no.
-   * Asking again with the same id returns the same request, never pays twice.
+   * An agent asks to pay a wallet address. Answers with the outcome:
+   * settled, waiting for a person to approve, or denied with the rule that
+   * said no. Asking again with the same id returns the same request, never
+   * pays twice.
    */
   async requestPayment(input: PaymentInput): Promise<RequestView> {
-    const { decimals, symbol } = this.policy.asset;
+    const { decimals } = this.policy.asset;
     if (!isAddress(input.to)) {
       throw new GuardError(
         "invalid_request",
@@ -250,6 +400,7 @@ export class GuardEngine {
       const existing = state.requests.get(id);
       if (existing) {
         const same =
+          existing.rail === "transfer" &&
           existing.agent === agent &&
           existing.to.toLowerCase() === input.to.toLowerCase() &&
           existing.amount === amount;
@@ -304,19 +455,437 @@ export class GuardEngine {
         return this.viewOf(this.load(at), id);
       }
 
-      // Allowed: record the request, then pay. The daily reservation is the
-      // request itself (still "requested" while the payment is in flight).
+      // Allowed: record the request, then pay.
       appendEvents(this.ledgerFile, [requested]);
       await this.settle(id, input.to, amount, reason);
-      const after = this.load(this.now().toISOString());
-      const view = this.viewOf(after, id);
-      if (view.status === "failed") {
-        // Kept as a failed request, with the payer's message for the person.
-        return view;
-      }
-      return view;
+      return this.viewOf(this.load(this.now().toISOString()), id);
     });
   }
+
+  // ---------------------------------------------------------------- x402 --
+
+  private hostAllowed(url: string): boolean {
+    if (this.policy.allowHosts.length === 0) return true;
+    return this.policy.allowHosts.includes(hostOf(url));
+  }
+
+  private async fetchTarget(
+    target: X402Target,
+    paymentHeader: string | null,
+  ): Promise<FetchOutcome> {
+    const headers: Record<string, string> = {
+      Accept: "application/json, text/plain;q=0.9, */*;q=0.8",
+      "User-Agent": "SpendFuse/0.1 (x402 guard)",
+    };
+    if (target.method === "POST") headers["Content-Type"] = "application/json";
+    if (paymentHeader) headers["PAYMENT-SIGNATURE"] = paymentHeader;
+    try {
+      const res = await fetch(target.url, {
+        method: target.method,
+        headers,
+        body: target.method === "POST" ? (target.body ?? "") : undefined,
+        redirect: "follow",
+        cache: "no-store",
+        signal: AbortSignal.timeout(RESOURCE_TIMEOUT_MS),
+      });
+      let raw: string;
+      try {
+        raw = await res.text();
+      } catch {
+        return { ok: false, message: "The resource's answer could not be read." };
+      }
+      const truncated = raw.length > MAX_RESOURCE_BODY_CHARS;
+      return {
+        ok: true,
+        response: {
+          status: res.status,
+          url: res.url || target.url,
+          headers: res.headers,
+          text: truncated ? raw.slice(0, MAX_RESOURCE_BODY_CHARS) : raw,
+          contentType: res.headers.get("content-type"),
+          truncated,
+        },
+      };
+    } catch (error) {
+      const timeout =
+        error instanceof Error &&
+        (error.name === "TimeoutError" || error.name === "AbortError");
+      return {
+        ok: false,
+        message: timeout
+          ? "The resource took too long to answer."
+          : "The resource could not be reached.",
+      };
+    }
+  }
+
+  /**
+   * Signs an EIP-3009 authorization for `amount` to the requirement's payTo,
+   * retries the request with PAYMENT-SIGNATURE and records the outcome.
+   * Returns the resource's answer on success; appends payment_failed and
+   * returns null otherwise.
+   */
+  private async payX402(
+    id: string,
+    target: X402Target,
+    challenge: X402Challenge,
+    requirement: X402Requirement,
+    domain: Eip3009Domain,
+    amount: bigint,
+  ): Promise<HttpResult | null> {
+    try {
+      const nowSec = Math.floor(this.now().getTime() / 1000);
+      const maxTimeout =
+        typeof requirement.maxTimeoutSeconds === "number"
+          ? Math.max(1, Math.min(Math.floor(requirement.maxTimeoutSeconds), 3600))
+          : 60;
+      const signed = await this.payer.signX402({
+        chainId: this.policy.asset.chainId,
+        asset: this.policy.asset.address,
+        domain,
+        to: requirement.payTo as `0x${string}`,
+        amount,
+        validAfter: nowSec - 30,
+        validBefore: nowSec + maxTimeout,
+      });
+      const header = encodeBase64Json(buildPaymentPayload(challenge, requirement, signed));
+      const paid = await this.fetchTarget(target, header);
+      if (!paid.ok) {
+        throw new X402PaymentError(
+          `The resource could not be reached after the payment was signed; it may or may not settle. Check with the provider. ${paid.message}`,
+          true,
+        );
+      }
+      const res = paid.response;
+      if (res.status >= 200 && res.status < 300) {
+        const settlement = parseSettlementResponse(res.headers.get("payment-response"));
+        if (settlement && settlement.success === false) {
+          throw new X402PaymentError(
+            `The resource server refused the payment (${settlement.errorReason ?? "settlement failed"}${settlement.errorMessage ? `: ${settlement.errorMessage}` : ""}).`,
+            false,
+          );
+        }
+        const http = toHttpResult(res);
+        saveX402Response(this.x402Dir, id, http);
+        appendEvents(this.ledgerFile, [
+          {
+            type: "payment_settled",
+            id,
+            at: this.now().toISOString(),
+            txHash: transactionHashOf(settlement),
+            simulated: this.payer.mode === "simulation",
+            amount: amount.toString(),
+          },
+        ]);
+        return http;
+      }
+      if (res.status === 402) {
+        const settlement = parseSettlementResponse(res.headers.get("payment-response"));
+        throw new X402PaymentError(
+          `The server asked for payment again instead of accepting the payment${settlement?.errorReason ? ` (${settlement.errorReason})` : ""}. Nothing was paid.`,
+          false,
+        );
+      }
+      throw new X402PaymentError(
+        `The resource server answered HTTP ${res.status} after the payment authorization was sent. Per x402 the payment settles only after a successful response, so nothing was charged.`,
+        false,
+      );
+    } catch (error) {
+      const failure =
+        error instanceof X402PaymentError
+          ? error
+          : new X402PaymentError(
+              error instanceof Error
+                ? error.message
+                : "The x402 payment could not be completed.",
+              false,
+            );
+      appendEvents(this.ledgerFile, [
+        {
+          type: "payment_failed",
+          id,
+          at: this.now().toISOString(),
+          error: failure.message.slice(0, 400),
+          counted: failure.counted,
+        },
+      ]);
+      return null;
+    }
+  }
+
+  private replayX402(
+    existing: RequestRecord,
+    { agent, target }: { agent: string; target: X402Target },
+  ): X402FetchResult {
+    const same =
+      existing.rail === "x402" &&
+      existing.agent === agent &&
+      existing.x402 !== null &&
+      existing.x402.url === target.url &&
+      existing.x402.method === target.method &&
+      (existing.x402.body ?? "") === (target.body ?? "");
+    if (!same) {
+      throw new GuardError(
+        "id_reused",
+        `Request id ${existing.id} was already used for a different request. Use a new id.`,
+        409,
+      );
+    }
+    return {
+      payment: this.view(existing),
+      http: existing.status === "settled" ? readX402Response(this.x402Dir, existing.id) : null,
+    };
+  }
+
+  /**
+   * An agent asks the guard to fetch a URL. If the resource answers HTTP 402
+   * (x402), the guard reads the challenge, applies the same policy as any
+   * payment (kill switch, allowlist, caps, approval line), signs an EIP-3009
+   * authorization when allowed, retries with PAYMENT-SIGNATURE and returns
+   * the resource's answer. A free resource is returned untouched.
+   */
+  async requestX402(input: X402FetchInput): Promise<X402FetchResult> {
+    const target = parseX402Target(input);
+    const { chainId, address: assetAddress, symbol } = this.policy.asset;
+    const reasonInput =
+      typeof input.reason === "string" ? input.reason.trim().slice(0, 280) : "";
+    const agent =
+      typeof input.agent === "string" ? input.agent.trim().slice(0, 64) || "agent" : "agent";
+    let requestedId: string | null = null;
+    if (input.id !== undefined && input.id !== null && input.id !== "") {
+      if (typeof input.id !== "string" || !REQUEST_ID.test(input.id)) {
+        throw new GuardError(
+          "invalid_request",
+          "id must be 1 to 64 letters, digits, hyphens or underscores.",
+        );
+      }
+      requestedId = input.id;
+    }
+
+    // A retry with an id already in the ledger: answer from it, no network.
+    if (requestedId) {
+      const existing = await this.lock(
+        () => this.load(this.now().toISOString()).requests.get(requestedId!) ?? null,
+      );
+      if (existing) return this.replayX402(existing, { agent, target });
+    }
+
+    // 1. Ask the resource once, without paying.
+    const probe = await this.fetchTarget(target, null);
+    if (!probe.ok) throw new GuardError("resource_unreachable", probe.message, 502);
+    const first = probe.response;
+    if (first.status !== 402) {
+      return { payment: null, http: toHttpResult(first) };
+    }
+
+    // 2. Read the x402 challenge and pick an option this guard can pay.
+    const challenge = parseChallenge(first.headers, first.text);
+    if (!challenge) {
+      throw new GuardError(
+        "unsupported_payment_required",
+        "The server asked for a payment but sent no readable x402 version 2 payment requirements.",
+        422,
+      );
+    }
+    const requirement = pickX402Requirement(challenge, {
+      chainId,
+      asset: assetAddress,
+    });
+    const domain = requirement ? x402DomainOf(requirement) : null;
+    if (!requirement || !domain) {
+      throw new GuardError(
+        "unsupported_payment_required",
+        `The server asks for a payment this guard cannot make: ${describeRequirements(challenge)}. This guard pays ${symbol} on eip155:${chainId} with the exact scheme and EIP-3009 only.`,
+        422,
+      );
+    }
+    const amount = BigInt(requirement.amount);
+    const payTo = requirement.payTo;
+    const resource = challenge.resource;
+    const label =
+      typeof resource?.description === "string" && resource.description.trim().length > 0
+        ? resource.description.trim()
+        : typeof resource?.serviceName === "string" && resource.serviceName.trim().length > 0
+          ? resource.serviceName.trim()
+          : hostOf(first.url || target.url);
+    const reason = (reasonInput || `x402: ${label}`).slice(0, 280);
+    const id = requestedId ?? newRequestId();
+
+    // 3. Decide and pay, under the lock.
+    return this.lock(async () => {
+      const now = this.now();
+      const at = now.toISOString();
+      const state = this.load(at);
+      const existing = state.requests.get(id);
+      if (existing) return this.replayX402(existing, { agent, target });
+
+      const day = dayOf(at);
+      const hostOk = this.hostAllowed(target.url) && (!first.url || this.hostAllowed(first.url));
+      const decision: Decision = hostOk
+        ? evaluatePayment(this.policy, payTo, amount, {
+            frozen: state.frozen,
+            spentToday: spentOn(state, day),
+            pendingToday: pendingOn(state, day),
+          })
+        : {
+            outcome: "deny",
+            reason: "host_not_allowed",
+            message: `Payments to ${hostOf(first.url || target.url)} are not allowed by the policy's allowHosts.`,
+          };
+      const meta: X402RequestMeta = {
+        url: target.url,
+        method: target.method,
+        ...(target.body !== undefined ? { body: target.body } : {}),
+      };
+      const requested: LedgerEvent = {
+        type: "payment_requested",
+        id,
+        at,
+        agent,
+        to: payTo,
+        amount: amount.toString(),
+        reason,
+        x402: meta,
+      };
+
+      if (decision.outcome === "deny") {
+        appendEvents(this.ledgerFile, [
+          requested,
+          {
+            type: "payment_denied",
+            id,
+            at,
+            reason: decision.reason,
+            message: decision.message,
+          },
+        ]);
+        return { payment: this.viewOf(this.load(at), id), http: null };
+      }
+      if (decision.outcome === "approval_required") {
+        const expiresAt = new Date(
+          now.getTime() + this.policy.approvalExpirySeconds * 1000,
+        ).toISOString();
+        appendEvents(this.ledgerFile, [
+          requested,
+          { type: "payment_pending", id, at, expiresAt },
+        ]);
+        return { payment: this.viewOf(this.load(at), id), http: null };
+      }
+
+      appendEvents(this.ledgerFile, [requested]);
+      const http = await this.payX402(id, target, challenge, requirement, domain, amount);
+      const view = this.viewOf(this.load(this.now().toISOString()), id);
+      return { payment: view, http: view.status === "settled" ? http : null };
+    });
+  }
+
+  /**
+   * After a human approved an x402 request: ask the resource again for a
+   * fresh challenge, check it still asks the same address and no more than
+   * the approved amount, then sign and pay. Any change or failure is
+   * recorded as a failed payment with a plain explanation.
+   */
+  private async completeApprovedX402(id: string, record: RequestRecord): Promise<void> {
+    const { decimals, symbol } = this.policy.asset;
+    const meta = record.x402;
+    if (!meta) {
+      appendEvents(this.ledgerFile, [
+        {
+          type: "payment_failed",
+          id,
+          at: this.now().toISOString(),
+          error: "The x402 details of this request are missing. Nothing was paid.",
+          counted: false,
+        },
+      ]);
+      return;
+    }
+    const target: X402Target = {
+      url: meta.url,
+      method: meta.method,
+      ...(meta.body !== undefined ? { body: meta.body } : {}),
+    };
+    try {
+      if (!this.hostAllowed(meta.url)) {
+        throw new X402PaymentError(
+          `Payments to ${hostOf(meta.url)} are not allowed by the policy's allowHosts. Nothing was paid.`,
+          false,
+        );
+      }
+      const probe = await this.fetchTarget(target, null);
+      if (!probe.ok) {
+        throw new X402PaymentError(
+          "The resource could not be reached to complete the approved payment. Nothing was paid.",
+          false,
+        );
+      }
+      const res = probe.response;
+      if (res.status !== 402) {
+        throw new X402PaymentError(
+          `The resource answered HTTP ${res.status} instead of asking for payment again. Nothing was paid; ask the agent to request again.`,
+          false,
+        );
+      }
+      if (res.url && !this.hostAllowed(res.url)) {
+        throw new X402PaymentError(
+          `Payments to ${hostOf(res.url)} are not allowed by the policy's allowHosts. Nothing was paid.`,
+          false,
+        );
+      }
+      const challenge = parseChallenge(res.headers, res.text);
+      const requirement = challenge
+        ? pickX402Requirement(challenge, {
+            chainId: this.policy.asset.chainId,
+            asset: this.policy.asset.address,
+          })
+        : null;
+      const domain = requirement ? x402DomainOf(requirement) : null;
+      if (!challenge || !requirement || !domain) {
+        throw new X402PaymentError(
+          "The resource sent no x402 payment option this guard can pay this time. Nothing was paid.",
+          false,
+        );
+      }
+      if (requirement.payTo.toLowerCase() !== record.to.toLowerCase()) {
+        throw new X402PaymentError(
+          `The payment address changed after approval (now ${requirement.payTo}). Nothing was paid; ask the agent to request again.`,
+          false,
+        );
+      }
+      const fresh = BigInt(requirement.amount);
+      if (fresh > record.amount) {
+        throw new X402PaymentError(
+          `The price changed after approval: now ${formatAmount(fresh, decimals)} ${symbol}, approved up to ${formatAmount(record.amount, decimals)} ${symbol}. Nothing was paid; ask the agent to request again.`,
+          false,
+        );
+      }
+      await this.payX402(id, target, challenge, requirement, domain, fresh);
+    } catch (error) {
+      const failure =
+        error instanceof X402PaymentError
+          ? error
+          : new X402PaymentError(
+              error instanceof Error ? error.message : "The x402 payment could not be completed.",
+              false,
+            );
+      appendEvents(this.ledgerFile, [
+        {
+          type: "payment_failed",
+          id,
+          at: this.now().toISOString(),
+          error: failure.message.slice(0, 400),
+          counted: failure.counted,
+        },
+      ]);
+    }
+  }
+
+  /** The stored answer of a settled x402 request, or null. */
+  getX402Response(id: string): HttpResult | null {
+    return readX402Response(this.x402Dir, id);
+  }
+
+  // ------------------------------------------------------------- shared --
 
   /** A person approves or denies a pending request. Approval pays it. */
   async decide(id: string, decision: "approve" | "deny"): Promise<RequestView> {
@@ -346,7 +915,11 @@ export class GuardEngine {
         );
       }
       appendEvents(this.ledgerFile, [{ type: "approval_approved", id, at }]);
-      await this.settle(id, record.to, record.amount, record.reason);
+      if (record.rail === "x402") {
+        await this.completeApprovedX402(id, record);
+      } else {
+        await this.settle(id, record.to, record.amount, record.reason);
+      }
       return this.viewOf(this.load(this.now().toISOString()), id);
     });
   }
@@ -406,7 +979,10 @@ export class GuardEngine {
         approvalAbove: this.policy.text.approvalAbove,
         perTransactionMaxBase: this.policy.perTransactionMax.toString(),
         dailyMaxBase: this.policy.dailyMax.toString(),
-        approvalAboveBase: this.policy.approvalAbove === null ? null : this.policy.approvalAbove.toString(),
+        approvalAboveBase:
+          this.policy.approvalAbove === null
+            ? null
+            : this.policy.approvalAbove.toString(),
       },
       day,
       spentToday: formatAmount(spent, decimals),
@@ -416,6 +992,7 @@ export class GuardEngine {
       pendingCount: pendingList.length,
       allowRecipients: [...this.policy.allowRecipients],
       denyRecipients: [...this.policy.denyRecipients],
+      allowHosts: [...this.policy.allowHosts],
       ledger: {
         entries: entries.length,
         verified: verify.ok,
@@ -437,4 +1014,17 @@ export class GuardEngine {
   async verify(): Promise<VerifyResult> {
     return verifyLedger(readLedger(this.ledgerFile));
   }
+}
+
+function x402DomainOf(requirement: X402Requirement): Eip3009Domain | null {
+  const extra = requirement.extra ?? {};
+  if (
+    typeof extra.name !== "string" ||
+    extra.name.length === 0 ||
+    typeof extra.version !== "string" ||
+    extra.version.length === 0
+  ) {
+    return null;
+  }
+  return { name: extra.name, version: extra.version };
 }

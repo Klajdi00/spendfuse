@@ -12,5 +12,6 @@
   "approvalAbove": "2",
   "allowRecipients": [],
   "denyRecipients": [],
+  "allowHosts": [],
   "approvalExpirySeconds": 300
 }

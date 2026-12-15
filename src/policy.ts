@@ -27,6 +27,11 @@ export interface Policy {
   allowRecipients: string[];
   /** Lower-case addresses that are never paid, whatever else says. */
   denyRecipients: string[];
+  /**
+   * Host names the guard may fetch for x402 payments (lower-case). Empty:
+   * any https host (and localhost for local tests).
+   */
+  allowHosts: string[];
   /** How long an approval request waits before it expires. */
   approvalExpirySeconds: number;
   /** The same numbers as written, for display. */
@@ -41,6 +46,7 @@ export type DenyReason =
   | "kill_switch"
   | "recipient_denied"
   | "recipient_not_allowed"
+  | "host_not_allowed"
   | "over_per_transaction_cap"
   | "over_daily_cap";
 
@@ -89,6 +95,28 @@ function addressList(value: unknown, name: string): string[] {
   return [...seen];
 }
 
+function hostList(value: unknown): string[] {
+  if (value === null || value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new PolicyError(
+      'policy.allowHosts must be a list of host names (for example ["api.example.com"]).',
+    );
+  }
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (
+      typeof entry !== "string" ||
+      !/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/i.test(entry.trim())
+    ) {
+      throw new PolicyError(
+        `policy.allowHosts holds something that is not a host name: ${JSON.stringify(entry)}.`,
+      );
+    }
+    seen.add(entry.trim().toLowerCase());
+  }
+  return [...seen];
+}
+
 /** Reads and checks a policy file's JSON. Throws PolicyError with a plain reason. */
 export function parsePolicy(json: unknown): Policy {
   if (!json || typeof json !== "object") {
@@ -129,6 +157,7 @@ export function parsePolicy(json: unknown): Policy {
 
   const allowRecipients = addressList(raw.allowRecipients, "allowRecipients");
   const denyRecipients = addressList(raw.denyRecipients, "denyRecipients");
+  const allowHosts = hostList(raw.allowHosts);
   const both = allowRecipients.filter((a) => denyRecipients.includes(a));
   if (both.length > 0) {
     throw new PolicyError(`An address is in both allowRecipients and denyRecipients: ${both.join(", ")}.`);
@@ -157,6 +186,7 @@ export function parsePolicy(json: unknown): Policy {
     approvalAbove,
     allowRecipients,
     denyRecipients,
+    allowHosts,
     approvalExpirySeconds,
     text: {
       perTransactionMax: formatAmount(perTransactionMax, decimals),

@@ -2,7 +2,7 @@
 // event in order. Nothing is stored twice: the ledger is the truth, so a
 // restart loses nothing and a hand-edited ledger is caught by verification.
 
-import type { LedgerEntry } from "./ledger.ts";
+import type { LedgerEntry, X402RequestMeta } from "./ledger.ts";
 
 export type RequestStatus =
   | "requested"
@@ -14,9 +14,17 @@ export type RequestStatus =
 
 export type ViewStatus = "pending" | "settled" | "failed" | "denied" | "expired";
 
+export type Rail = "transfer" | "x402";
+
 export interface RequestRecord {
   id: string;
   agent: string;
+  /** How the money leaves: a direct transfer, or an x402 payment to a resource. */
+  rail: Rail;
+  /** For x402: the URL the agent asked for. */
+  url: string | null;
+  /** For x402: what to re-fetch after an approval and for the stored result. */
+  x402: X402RequestMeta | null;
   to: string;
   /** Base units. */
   amount: bigint;
@@ -29,6 +37,8 @@ export interface RequestRecord {
   settledAt: string | null;
   txHash: string | null;
   simulated: boolean;
+  /** A failed payment that still counts as spent (it may have moved). */
+  counted: boolean;
   /** Why it stopped: a rule, a person, expiry or a failed payment. */
   denyReason: string | null;
   denyMessage: string | null;
@@ -52,6 +62,9 @@ export function replay(entries: LedgerEntry[]): ReplayState {
         state.requests.set(event.id, {
           id: event.id,
           agent: event.agent,
+          rail: event.x402 ? "x402" : "transfer",
+          url: event.x402 ? event.x402.url : null,
+          x402: event.x402 ?? null,
           to: event.to,
           amount: BigInt(event.amount),
           reason: event.reason,
@@ -63,6 +76,7 @@ export function replay(entries: LedgerEntry[]): ReplayState {
           settledAt: null,
           txHash: null,
           simulated: false,
+          counted: false,
           denyReason: null,
           denyMessage: null,
         });
@@ -117,6 +131,9 @@ export function replay(entries: LedgerEntry[]): ReplayState {
           r.txHash = event.txHash;
           r.simulated = event.simulated;
           r.settledAt = event.at;
+          if (typeof event.amount === "string" && /^\d{1,78}$/.test(event.amount)) {
+            r.amount = BigInt(event.amount);
+          }
         }
         break;
       }
@@ -127,6 +144,7 @@ export function replay(entries: LedgerEntry[]): ReplayState {
           r.denyReason = "payment_failed";
           r.denyMessage = event.error;
           r.settledAt = event.at;
+          r.counted = event.counted === true;
         }
         break;
       }
@@ -140,11 +158,18 @@ export function dayOf(iso: string): string {
   return iso.slice(0, 10);
 }
 
-/** Settled payments requested on that UTC day. Failed ones don't count. */
+/**
+ * Money that left (settled) or may have left (a failed x402 payment after
+ * its authorization was sent), for requests made on that UTC day. Ordinary
+ * failures (reverted transfer, refused x402 payment) don't count.
+ */
 export function spentOn(state: ReplayState, day: string): bigint {
   let total = 0n;
   for (const r of state.requests.values()) {
-    if (r.status === "settled" && dayOf(r.requestedAt) === day) total += r.amount;
+    if (dayOf(r.requestedAt) !== day) continue;
+    if (r.status === "settled" || (r.status === "failed" && r.counted)) {
+      total += r.amount;
+    }
   }
   return total;
 }

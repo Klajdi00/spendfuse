@@ -467,11 +467,12 @@
                 ? "<span>" + esc(short(r.txHash)) + "</span>"
                 : "";
           const detail = r.denyMessage ? '<div class="row-sub">' + esc(r.denyMessage) + "</div>" : "";
+          const rail = r.rail === "x402" && r.url ? "x402 → " + esc(r.url) + "<br>" : "";
           li.innerHTML =
             '<div><span class="pill pill-' + esc(r.status) + '">' + esc(label) + "</span></div>" +
             '<div class="row-main">' +
-              '<div class="row-title"><span class="amt">' + esc(r.amount) + " " + esc(r.asset) + "</span> → " + esc(r.agent) + "</div>" +
-              '<div class="row-sub"><code>' + esc(r.to) + "</code>" + (r.reason ? " · " + esc(r.reason) : "") + "</div>" +
+              '<div class="row-title"><span class="amt">' + esc(r.amount) + " " + esc(r.asset) + "</span> → " + esc(r.agent) + (r.rail === "x402" ? " · x402" : "") + "</div>" +
+              '<div class="row-sub">' + rail + "<code>" + esc(r.to) + "</code>" + (r.reason ? " · " + esc(r.reason) : "") + "</div>" +
               detail +
             "</div>" +
             '<div class="row-side">' + esc(when(r.requestedAt)) + "<br>" + side + "</div>";

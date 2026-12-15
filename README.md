@@ -2,30 +2,36 @@
 
 **The seatbelt for AI agents with wallets.**
 
-AI agents are starting to pay for things on their own (API calls with x402,
-compute, data, subscriptions). Give an agent a wallet and a prompt, and one
-bad instruction, prompt injection or SDK bug can empty it. A prompt can't
-enforce a budget. **Code can.**
+AI agents are starting to pay for things on their own — mostly **x402**
+("HTTP 402 Payment Required": a URL answers 402 with a price in USDC and the
+caller pays per request). Give an agent a wallet and a prompt, and one bad
+instruction, prompt injection or SDK bug can empty it. A prompt can't enforce
+a budget. **Code can.**
 
 SpendFuse sits between any AI agent and the money:
 
 - **Hard caps** — a fixed maximum per payment and per UTC day. Never
   overridable, not even by a human approval.
-- **Allowlist / deny list** — who the agent may pay at all.
+- **Allowlist / deny list** — which wallet addresses the agent may pay, and
+  (for x402) which web hosts it may buy from.
 - **Human approval** — payments above a line wait for a person to click
   **Approve and pay** (or Deny) in the console; they expire on their own.
 - **Kill switch** — one button freezes every payment instantly, including
   pending approvals.
 - **Audit log** — every request, decision and outcome in an append-only
   hash-chained ledger; edit any line and verification says exactly where.
-- **MCP server** — agents call `pay`, `payment_status`, `guard_status` as
-  Model Context Protocol tools (Claude Code, Codex, any MCP client).
+- **MCP server** — agents call the guard as Model Context Protocol tools
+  (Claude Code, Codex, any MCP client).
 - **The agent never holds the key.** It only has an API token that can ask;
   the guard holds the wallet and enforces the policy before signing anything.
+- **Two rails, one policy:** direct ERC-20 transfers to an address, and
+  **x402 payments** (exact scheme, EIP-3009 `transferWithAuthorization`) to
+  any paid URL.
 
 > **Status: early MVP.** Runs in **simulation mode** by default (no key, no
-> real money moves). Live transfers work on Base and Base Sepolia with an
-> ERC-20 (USDC) via the guard's own key. See [Roadmap](#roadmap).
+> real money moves: transfers and x402 signatures are simulated). **Live
+> mode** (one env key) sends real USDC transfers and signs real EIP-3009
+> x402 payments on Base and Base Sepolia. See [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -48,9 +54,9 @@ Open **http://127.0.0.1:3300/**, paste the admin token, and you are in the
 console.
 
 ```bash
-npm test          # 49 tests: money, policy, ledger, engine, HTTP API, config
+npm test          # 85 tests: money, policy, ledger, engine, x402, HTTP API, config
 npm run typecheck
-node scripts/mcp-smoke.mjs   # with the guard running: an MCP client end to end
+node scripts/mcp-smoke.mjs   # with the guard running: a real MCP client end to end
 ```
 
 ## Try it without an agent
@@ -72,15 +78,70 @@ curl -s -X POST http://127.0.0.1:3300/api/admin/approvals/<id> \
   -H "Authorization: Bearer dev-admin-token" -H "Content-Type: application/json" \
   -d '{"decision":"approve"}'
 
-# 4. Over a cap or above the daily limit: denied with the rule that said no
+# 4. Over a cap: denied with the rule that said no
 curl -s -X POST http://127.0.0.1:3300/api/payments \
   -H "Authorization: Bearer dev-agent-token" -H "Content-Type: application/json" \
   -d '{"to":"0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed","amount":"9"}'
 
-# 5. Freeze everything / unfreeze
+# 5. x402: fetch a URL that asks for payment (HTTP 402). Free URLs come back
+#    untouched; paid ones go through the same policy, caps and approvals.
+curl -s -X POST http://127.0.0.1:3300/api/x402/fetch \
+  -H "Authorization: Bearer dev-agent-token" -H "Content-Type: application/json" \
+  -d '{"url":"https://api.example.com/premium-data","reason":"Market data"}'
+# -> { payment: { status: "settled" | "pending" | "denied" | "failed", ... }, http: { status, body, ... } | null }
+# Once settled (immediately or after an approval), collect the answer:
+curl -s http://127.0.0.1:3300/api/x402/result/<id> -H "Authorization: Bearer dev-agent-token"
+
+# 6. Freeze everything / unfreeze
 curl -s -X POST http://127.0.0.1:3300/api/admin/kill \
   -H "Authorization: Bearer dev-admin-token" -H "Content-Type: application/json" -d '{"on":true}'
 ```
+
+Note: in **simulation mode** the x402 signature is fake, so a real x402
+server will refuse it (recorded as `failed`, nothing spent); the flow is
+exercised against the local mock x402 server in the tests and the MCP smoke
+script. Real x402 purchases need live mode (a funded key).
+
+## The x402 rail (HTTP 402 payments)
+
+`POST /api/x402/fetch` with `{ "url": "https://…", "method"?: "GET"|"POST", "body"?: …, "reason"?: "…", "id"?: "…" }`:
+
+1. The guard asks the URL once **without paying**. If the answer is not 402,
+   it returns the answer untouched (`payment: null`) — no payment, no ledger
+   entry.
+2. On 402, the guard reads the **x402 v2** `PAYMENT-REQUIRED` header (or a
+   v2 JSON body) and picks the first option it can pay: scheme `exact`,
+   network `eip155:<your chain>`, your token address, EIP-3009 transfer
+   (default; Permit2/ERC-7710/upfront flows are skipped), a valid `payTo`
+   and amount, and the token's EIP-712 domain in `extra.name` /
+   `extra.version`. If there is none, it answers `422` and pays nothing.
+3. The **same policy** applies: kill switch, `allowHosts`, recipient
+   allow/deny lists, per-payment cap, daily cap (settled + pending), then
+   the approval line. Everything goes in the ledger like any payment.
+4. Within the limits: the guard signs an **EIP-3009
+   `TransferWithAuthorization`** for exactly the quoted amount and `payTo`
+   (valid for `maxTimeoutSeconds`, capped at one hour), retries the request
+   with `PAYMENT-SIGNATURE` (base64 JSON `{ x402Version: 2, resource,
+   accepted, payload: { signature, authorization } }`), and reads
+   `PAYMENT-RESPONSE` for the settlement transaction.
+5. On success the resource's answer is returned and stored (body up to
+   200 KB, in `data/x402-responses/<id>.json`, gitignored). `GET
+   /api/x402/result/<id>` returns the payment view plus the stored answer
+   once settled.
+6. Above the approval line: `status: "pending"`, no signature is made yet.
+   When a person approves, the guard **asks the URL again** for a fresh
+   challenge and only pays if the `payTo` is still the same and the price
+   is **no higher** than what was approved (a lower price is paid at the
+   lower price; a higher price or another address fails with a plain
+   message and pays nothing). Pending requests expire like any other.
+7. Failures are recorded with a plain explanation. If the request fails
+   **after** the signed authorization was sent (network error, timeout), the
+   payment may still settle, so that failed request **counts against the
+   daily cap** to be safe; a refusal or a server error does not.
+
+Only one payment option is used per call, and only the guard's own token on
+its own chain. The agent never sees the challenge's signing key or the
+wallet key: it just gets the answer or a clear no.
 
 ## Connect an agent over MCP
 
@@ -116,30 +177,33 @@ Tools exposed to the agent:
 
 | Tool | What it does |
 | --- | --- |
-| `pay(to, amount, reason?, request_id?)` | Ask the guard to pay `amount` USDC as text (`"1.50"`). Answer: `settled`, `pending` (waiting for a person), `denied` (with the rule and a plain message) or `failed`. |
+| `pay(to, amount, reason?, request_id?)` | Ask the guard to pay `amount` USDC as text (`"1.50"`) to a wallet address. Answer: `settled`, `pending` (waiting for a person), `denied` (with the rule and a plain message) or `failed`. |
 | `payment_status(id)` | Check a payment later (e.g. after a human approved it). |
+| `fetch_paid_url(url, method?, body?, reason?, request_id?)` | Ask the guard to fetch a URL that may require an x402 payment. Free URL → answer with `payment: null`. Paid → same policy; when settled the answer is in `http.status` / `http.body`; when pending, wait for a person then call `x402_result`. |
+| `x402_result(id)` | A payment request and, once settled, the stored answer of the x402 resource. |
 | `guard_status()` | Freeze state, today's budget, limits, pending count. |
 
 `request_id` makes retries safe: the same id with the same details returns
 the same request and **never pays twice**. Reusing an id for a different
-payment is refused (409).
+payment or URL is refused (409).
 
 ## How the guard decides
 
-For every request, in this order:
+For every request (direct transfer, or the quote of an x402 call), in this
+order:
 
 1. **Kill switch on** → denied (`kill_switch`).
 2. **Recipient on the deny list** → denied (`recipient_denied`).
 3. **Allowlist non-empty and recipient not on it** → denied (`recipient_not_allowed`).
-4. **Amount > `perTransactionMax`** → denied (`over_per_transaction_cap`).
-5. **Settled today + waiting today + amount > `dailyMax`** → denied (`over_daily_cap`).
+4. **(x402) host not in `allowHosts`** (when the list is non-empty) → denied (`host_not_allowed`).
+5. **Amount > `perTransactionMax`** → denied (`over_per_transaction_cap`).
+6. **Settled today + waiting today + amount > `dailyMax`** → denied (`over_daily_cap`).
    Pending approvals reserve their share of the day until approved, denied or expired.
-6. **Amount > `approvalAbove`** → waits for a person (`pending`).
-7. Otherwise → paid (`settled`).
+7. **Amount > `approvalAbove`** → waits for a person (`pending`).
+8. Otherwise → paid (`settled`).
 
-Hard caps (1–5) are never overridable. A human approval only resolves
-step 6. A request without an `id` gets a generated one (`pay_…`).
-"Today" is the UTC day of the request.
+Hard caps (1–6) are never overridable. A human approval only resolves
+step 7. "Today" is the UTC day of the request.
 
 ## Policy (`policy.json`)
 
@@ -158,6 +222,7 @@ step 6. A request without an `id` gets a generated one (`pay_…`).
   "approvalAbove": "2",
   "allowRecipients": [],
   "denyRecipients": [],
+  "allowHosts": [],
   "approvalExpirySeconds": 300
 }
 ```
@@ -166,6 +231,9 @@ step 6. A request without an `id` gets a generated one (`pay_…`).
   integer base units (no floating point).
 - `allowRecipients: []` means anyone not denied may be paid; once non-empty,
   only those addresses may be paid. `denyRecipients` always wins.
+- `allowHosts: []` means any https host may be fetched for x402; once
+  non-empty (e.g. `["api.example.com"]`), only those hosts (and redirects to
+  them) are paid.
 - `approvalAbove: null` disables human approval (not recommended).
 - The example uses Base Sepolia USDC (testnet). For Base mainnet USDC use
   `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`, chainId `8453`, network
@@ -173,15 +241,18 @@ step 6. A request without an `id` gets a generated one (`pay_…`).
 
 ## Simulation vs live
 
-- **Simulation (default):** no `FUSE_PRIVATE_KEY` set → payments are
-  simulated, with deterministic fake transaction hashes. Nothing real moves.
-  The console shows a SIMULATION badge and strip.
+- **Simulation (default):** no `FUSE_PRIVATE_KEY` set → transfers, EIP-3009
+  signatures and settlement hashes are simulated. Nothing real moves. The
+  console shows a SIMULATION badge and strip.
 - **Live:** set `FUSE_PRIVATE_KEY` (the guard's own wallet, 0x + 64 hex) and
   real tokens `FUSE_AGENT_TOKEN` and `FUSE_ADMIN_TOKEN` (≥ 16 characters,
-  different, both required). The guard sends `transfer(recipient, amount)` on
-  the policy's chain with its own key and waits for confirmation. A revert or
-  RPC error is recorded as `failed` and does **not** count as spent.
-  Optional `FUSE_RPC_URL` picks a private RPC.
+  different, both required). Transfers: the guard sends
+  `transfer(recipient, amount)` on the policy's chain with its own key and
+  waits for confirmation. x402: it signs a real EIP-712
+  `TransferWithAuthorization` from that same key (the facilitator pays the
+  gas and settles it). A revert, RPC error or refused payment is recorded as
+  `failed` and does not count as spent. Optional `FUSE_RPC_URL` picks a
+  private RPC.
 
 **Never put a key with more money than you are willing to lose in the guard
 wallet.** It is a hot wallet with hard limits, not a vault. Keep only a small
@@ -192,7 +263,7 @@ float in it.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `FUSE_POLICY` | `policy.json` | Policy file path |
-| `FUSE_DATA_DIR` | `data` | Where `ledger.jsonl` is kept |
+| `FUSE_DATA_DIR` | `data` | Where `ledger.jsonl` and `x402-responses/` are kept |
 | `FUSE_PORT` | `3300` | HTTP port |
 | `FUSE_HOST` | `127.0.0.1` | Bind address |
 | `FUSE_PRIVATE_KEY` | unset | Wallet key; set = live mode |
@@ -214,27 +285,38 @@ token only.
 | `GET /api/status` | agent/admin | Freeze state, limits, spent/pending/remaining today, pending and recent requests |
 | `POST /api/payments` | agent/admin | `{ id?, to, amount, reason? }` → a request view |
 | `GET /api/payments/:id` | agent/admin | One request |
+| `POST /api/x402/fetch` | agent/admin | `{ url, method?, body?, reason?, id? }` → `{ payment, http }` (see the x402 rail) |
+| `GET /api/x402/result/:id` | agent/admin | `{ payment, http }`: a settled x402 request and its stored answer |
 | `POST /api/admin/approvals/:id` | admin | `{ decision: "approve" \| "deny" }` |
 | `POST /api/admin/kill` | admin | `{ on: true \| false }` |
 | `GET /api/admin/ledger` | admin | `{ verify, entries }`: the full hash-chained log |
 
 Errors are `{ error, message }`: `400` invalid request, `401` missing/wrong
 token, `403` wrong role, `404` unknown id/route, `409` not pending / id
-reused / frozen.
+reused / frozen, `422` x402 payment option this guard cannot pay, `502` the
+resource could not be reached.
 
 ## Security model (what it protects against, and what it doesn't)
 
 **Protects against:** an agent overspending, a prompt-injected agent draining
 the wallet, a buggy agent SDK with no spending limit, paying an unknown
-recipient, runaway loops (daily cap), a compromised agent process (it only
-has an agent token, never the key), a late charge while you are asleep
-(approval expiry). Tampering with the audit log is detectable by hash chain.
+recipient or an unlisted host, runaway loops (daily cap), a compromised agent
+process (it only has an agent token, never the key), a late charge while you
+are asleep (approval expiry), a price or address changed after approval (the
+guard re-checks the fresh x402 challenge). Tampering with the audit log is
+detectable by hash chain.
 
 **Does not protect against:** someone who has the guard's private key or the
-env file, someone with write access to the ledger file (they can delete
-lines; the remaining chain still verifies, so keep backups/anchor the latest
-hash), the admin token being stolen (it can freeze/unfreeze and approve),
-a compromised guard host, or a hacked/upgraded token contract.
+env file, someone with write access to the ledger or stored responses
+(deleting lines cannot be detected from the remaining chain alone — keep
+backups or anchor the latest hash), the admin token being stolen (it can
+freeze/unfreeze and approve), a compromised guard host, or a hacked/upgraded
+token contract. The x402 URL is fetched by the guard: use `allowHosts` to
+limit where an agent can send it (localhost is always allowed for local
+tests; private network addresses are not blocked otherwise). An x402
+authorization is a bearer cheque for the exact amount, payTo and time window
+signed; if the network fails after it was sent, the payment may still settle
+(recorded as failed and counted against the daily cap).
 
 **On-chain enforcement is the next step:** today the caps are enforced by
 the guard process before it signs. A smart-account (ERC-4337) version where
@@ -243,19 +325,21 @@ roadmap.
 
 ## Roadmap
 
+- [x] **x402 rail**: pay an HTTP 402 API call directly (EIP-3009 `transferWithAuthorization`), same policy, approvals and ledger
 - [ ] **On-chain session keys / smart account module** so limits hold even if the guard is down
-- [ ] **x402 rail**: pay an HTTP 402 API call directly (EIP-3009 `transferWithAuthorization` for USDC), same policy
-- [ ] Telegram approval buttons (Approve / Deny on the phone)
+- [ ] Webhooks / Telegram approval buttons (Approve / Deny on the phone)
 - [ ] Per-agent budgets and several agents, each with its own token and limits
 - [ ] Human approval for new recipients (not a hard deny)
+- [ ] x402 v1 servers, `upto` scheme, Permit2 options (today: v2 exact EIP-3009 only)
 - [ ] Ledger anchoring (latest hash posted on-chain or notarised) and export to SIEM
 - [ ] Hosted version with a team console (paid plan)
 
 ## Stack
 
 Node.js + TypeScript, no web framework (Node's `http`), viem for the live
-wallet, `@modelcontextprotocol/sdk` for MCP, Zod for tool schemas, Vitest.
-State = one hash-chained JSONL ledger; no database.
+wallet and EIP-712 signatures, `@modelcontextprotocol/sdk` for MCP, Zod for
+tool schemas, Vitest. State = one hash-chained JSONL ledger, plus one JSON
+file per stored x402 answer; no database.
 
 ## Licence
 

@@ -297,6 +297,9 @@ describe("payer failures and ledger verification", () => {
       pay: async () => {
         throw new Error("RPC down");
       },
+      signX402: async () => {
+        throw new Error("not used");
+      },
     };
     const { engine } = setup({ payer: failing });
     const view = await ask(engine, "1");
