@@ -1,0 +1,602 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SpendFuse — agent spending firewall</title>
+    <style>
+      :root {
+        --bg: #0a0c10;
+        --panel: #12161d;
+        --panel-2: #171c25;
+        --line: #232b37;
+        --text: #e9edf3;
+        --muted: #8b94a3;
+        --accent: #c8ff3d;
+        --accent-ink: #0e1200;
+        --amber: #ffb84d;
+        --red: #ff5c5c;
+        --green: #4ade80;
+        --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+        --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; }
+      body {
+        background:
+          radial-gradient(900px 420px at 85% -10%, rgba(200, 255, 61, 0.09), transparent 60%),
+          radial-gradient(700px 380px at 0% 0%, rgba(80, 130, 255, 0.08), transparent 55%),
+          var(--bg);
+        color: var(--text);
+        font-family: var(--sans);
+        font-size: 15px;
+        line-height: 1.5;
+        min-height: 100vh;
+      }
+      button { font: inherit; cursor: pointer; }
+      input, select { font: inherit; }
+      .mono { font-family: var(--mono); }
+      [hidden] { display: none !important; }
+
+      /* Gate */
+      .gate { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+      .gate-card {
+        width: 100%; max-width: 420px; background: var(--panel);
+        border: 1px solid var(--line); border-radius: 20px; padding: 28px;
+        box-shadow: 0 30px 80px rgba(0, 0, 0, 0.45);
+      }
+      .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 19px; letter-spacing: -0.01em; }
+      .brand svg { width: 24px; height: 24px; color: var(--accent); }
+      .gate-card h1 { font-size: 26px; letter-spacing: -0.02em; margin: 18px 0 6px; }
+      .gate-card p { color: var(--muted); margin: 0 0 18px; font-size: 14px; }
+      label { display: block; font-size: 11px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; }
+      input[type="text"], input[type="password"], input[type="number"] {
+        width: 100%; height: 44px; border-radius: 12px; border: 1px solid var(--line);
+        background: var(--bg); color: var(--text); padding: 0 12px; outline: none;
+      }
+      input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(200, 255, 61, 0.15); }
+      .btn {
+        display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+        min-height: 44px; border-radius: 12px; border: 1px solid var(--line);
+        background: var(--panel-2); color: var(--text); font-weight: 700; padding: 0 16px;
+        transition: transform 0.05s ease, background 0.15s ease, border-color 0.15s ease;
+      }
+      .btn:hover { border-color: #3a4658; }
+      .btn:active { transform: translateY(1px); }
+      .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+      .btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+      .btn-primary:hover { background: #d6ff66; border-color: #d6ff66; }
+      .btn-danger { background: var(--red); border-color: var(--red); color: #1c0303; }
+      .btn-danger:hover { background: #ff7a7a; border-color: #ff7a7a; }
+      .btn-approve { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+      .btn-deny { background: transparent; border-color: #3a2630; color: #ffb3b3; }
+      .btn-deny:hover { border-color: var(--red); color: var(--red); }
+      .btn-sm { min-height: 38px; padding: 0 12px; font-size: 13px; border-radius: 10px; }
+      .btn-block { width: 100%; }
+      .error { color: var(--red); font-size: 13px; font-weight: 600; margin: 10px 0 0; }
+      .link-btn { background: none; border: none; color: var(--muted); font-size: 13px; font-weight: 600; padding: 8px; }
+      .link-btn:hover { color: var(--text); }
+
+      /* Top bar */
+      .top {
+        display: flex; align-items: center; justify-content: space-between; gap: 12px;
+        padding: 14px 20px; border-bottom: 1px solid var(--line);
+        position: sticky; top: 0; z-index: 5; background: rgba(10, 12, 16, 0.88);
+        backdrop-filter: blur(10px); flex-wrap: wrap;
+      }
+      .top-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      .badge {
+        display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
+        border-radius: 999px; border: 1px solid var(--line); font-size: 11px; font-weight: 800;
+        letter-spacing: 0.08em; text-transform: uppercase; white-space: nowrap;
+      }
+      .badge-sim { background: rgba(255, 184, 77, 0.12); border-color: rgba(255, 184, 77, 0.4); color: var(--amber); }
+      .badge-live { background: rgba(255, 92, 92, 0.14); border-color: rgba(255, 92, 92, 0.45); color: #ff8f8f; }
+      .badge-ok { background: rgba(74, 222, 128, 0.1); border-color: rgba(74, 222, 128, 0.35); color: var(--green); }
+      .badge-bad { background: rgba(255, 92, 92, 0.14); border-color: rgba(255, 92, 92, 0.45); color: #ff8f8f; }
+      .strip {
+        font-size: 13px; font-weight: 600; padding: 9px 20px; text-align: center;
+        background: rgba(255, 184, 77, 0.1); color: #ffd28f; border-bottom: 1px solid rgba(255, 184, 77, 0.25);
+      }
+      .strip.live { background: rgba(255, 92, 92, 0.12); color: #ffb3b3; border-color: rgba(255, 92, 92, 0.3); }
+
+      .wrap { max-width: 1120px; margin: 0 auto; padding: 22px 20px 56px; }
+      .eyebrow { font-size: 11px; font-weight: 800; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); margin: 0; }
+      h2 { font-size: 19px; letter-spacing: -0.01em; margin: 0; }
+      .muted { color: var(--muted); }
+      .sm { font-size: 13px; }
+
+      .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
+      .card { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 18px; min-width: 0; }
+      .stat-label { font-size: 11px; font-weight: 800; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
+      .stat-big { font-size: 34px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.05; margin: 8px 0 2px; font-variant-numeric: tabular-nums; }
+      .stat-big small { font-size: 15px; font-weight: 700; color: var(--muted); letter-spacing: 0; margin-left: 4px; }
+      .bar { height: 8px; border-radius: 999px; background: #1d2430; overflow: hidden; margin: 12px 0 8px; }
+      .bar > span { display: block; height: 100%; width: 0%; background: var(--accent); border-radius: 999px; transition: width 0.3s ease; }
+      .bar.warn > span { background: var(--amber); }
+      .limits { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 7px; font-size: 14px; }
+      .limits li { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+      .limits b { font-weight: 700; }
+      .kill-state { display: flex; align-items: center; gap: 8px; margin: 10px 0 14px; font-weight: 800; font-size: 15px; }
+      .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 4px rgba(74, 222, 128, 0.15); flex: none; }
+      .dot.frozen { background: var(--red); box-shadow: 0 0 0 4px rgba(255, 92, 92, 0.18); }
+
+      .cols { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 14px; margin-top: 14px; align-items: start; }
+      .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+      .count-pill { font-family: var(--mono); font-size: 13px; color: var(--muted); }
+
+      .pending { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+      .request {
+        border: 1px solid rgba(255, 184, 77, 0.35); border-left: 3px solid var(--amber);
+        background: linear-gradient(180deg, rgba(255, 184, 77, 0.07), rgba(255, 184, 77, 0.02));
+        border-radius: 14px; padding: 14px;
+      }
+      .request-top { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+      .request-amount { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+      .request-amount small { font-size: 13px; color: var(--muted); font-weight: 700; }
+      .request-meta { color: var(--muted); font-size: 13px; }
+      .request-reason { margin: 6px 0 0; font-weight: 600; overflow-wrap: anywhere; }
+      .request-to { font-family: var(--mono); font-size: 12.5px; color: #aeb8c8; overflow-wrap: anywhere; }
+      .request-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+      .request-actions .btn { flex: 1 1 140px; }
+      .empty { border: 1px dashed var(--line); border-radius: 14px; padding: 18px; color: var(--muted); font-size: 14px; }
+
+      .form-grid { display: grid; gap: 12px; margin-top: 12px; }
+      .field label { margin-bottom: 5px; }
+      .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+      .result { margin: 12px 0 0; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+      .result.ok { color: var(--green); }
+      .result.err { color: var(--red); }
+      .result.wait { color: var(--amber); }
+
+      .activity { margin-top: 14px; }
+      .rows { list-style: none; margin: 0; padding: 0; }
+      .row { display: grid; grid-template-columns: 92px minmax(0, 1fr) auto; gap: 12px; padding: 12px 4px; border-top: 1px solid var(--line); align-items: start; }
+      .pill {
+        display: inline-flex; align-items: center; justify-content: center; height: 24px; padding: 0 8px;
+        border-radius: 999px; font-size: 10.5px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; white-space: nowrap;
+      }
+      .pill-settled { background: rgba(74, 222, 128, 0.12); color: var(--green); }
+      .pill-pending { background: rgba(255, 184, 77, 0.14); color: var(--amber); }
+      .pill-denied { background: rgba(255, 92, 92, 0.14); color: #ff8f8f; }
+      .pill-failed { background: rgba(255, 92, 92, 0.14); color: #ff8f8f; }
+      .pill-expired { background: rgba(139, 148, 163, 0.14); color: #aeb8c8; }
+      .row-main { min-width: 0; }
+      .row-title { font-weight: 700; overflow-wrap: anywhere; }
+      .row-title .amt { font-variant-numeric: tabular-nums; }
+      .row-sub { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; margin-top: 2px; }
+      .row-sub code { font-family: var(--mono); font-size: 12px; color: #aeb8c8; }
+      .row-side { text-align: right; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+      .row-side a { color: var(--accent); text-decoration: none; }
+      .row-side a:hover { text-decoration: underline; }
+      .ledger-foot { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
+
+      .toast {
+        position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%);
+        background: #1c2330; border: 1px solid #344052; color: var(--text);
+        padding: 10px 16px; border-radius: 12px; font-size: 13.5px; font-weight: 600;
+        box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5); max-width: min(92vw, 520px); z-index: 20;
+      }
+      .toast.err { border-color: rgba(255, 92, 92, 0.5); color: #ffc2c2; }
+      .toast.ok { border-color: rgba(74, 222, 128, 0.4); color: #c6f6d5; }
+
+      @media (max-width: 980px) {
+        .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .cols { grid-template-columns: 1fr; }
+      }
+      @media (max-width: 560px) {
+        .wrap { padding: 16px 14px 48px; }
+        .stats { grid-template-columns: 1fr 1fr; gap: 10px; }
+        .card { padding: 14px; border-radius: 16px; }
+        .stat-big { font-size: 26px; }
+        .row { grid-template-columns: 1fr; gap: 6px; }
+        .row-side { text-align: left; }
+        .top { padding: 12px 14px; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="gate" class="gate">
+      <form id="gate-form" class="gate-card" novalidate>
+        <div class="brand">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 2c3 3.2 6 6.7 6 11a6 6 0 1 1-12 0c0-4.3 3-7.8 6-11Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+            <path d="M12 11v6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          SpendFuse
+        </div>
+        <h1>Agent spending firewall</h1>
+        <p>
+          Paste the admin token printed in your terminal (or the one set in
+          <span class="mono">FUSE_ADMIN_TOKEN</span>).
+        </p>
+        <label for="token-input">Admin token</label>
+        <input id="token-input" type="password" autocomplete="off" spellcheck="false" placeholder="dev-admin-token" />
+        <p id="gate-error" class="error" role="alert" hidden></p>
+        <button id="token-submit" class="btn btn-primary btn-block" type="submit" style="margin-top: 14px">Open the console</button>
+      </form>
+    </div>
+
+    <div id="app" hidden>
+      <header class="top">
+        <div class="brand">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 2c3 3.2 6 6.7 6 11a6 6 0 1 1-12 0c0-4.3 3-7.8 6-11Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+            <path d="M12 11v6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          SpendFuse
+        </div>
+        <div class="top-right">
+          <span id="mode-badge" class="badge">…</span>
+          <span id="ledger-badge" class="badge">…</span>
+          <button id="lock" class="link-btn" type="button">Lock</button>
+        </div>
+      </header>
+      <div id="mode-strip" class="strip"></div>
+
+      <main class="wrap">
+        <p class="eyebrow" id="today-label">Today's budget</p>
+        <section class="stats" aria-label="Overview">
+          <div class="card">
+            <div class="stat-label">Spent today</div>
+            <div class="stat-big"><span id="spent-value">0</span><small id="spent-limit"></small></div>
+            <div class="bar" id="spent-bar-wrap"><span id="spent-bar"></span></div>
+            <div class="muted sm" id="spent-sub"></div>
+          </div>
+          <div class="card">
+            <div class="stat-label">Waiting for you</div>
+            <div class="stat-big"><span id="pending-count">0</span><small id="pending-word">requests</small></div>
+            <div class="muted sm">A payment above the approval line waits here until a person says yes or no.</div>
+          </div>
+          <div class="card">
+            <div class="stat-label">Hard limits</div>
+            <ul class="limits">
+              <li><span class="muted">Per payment</span><b id="limit-per-tx">—</b></li>
+              <li><span class="muted">Needs approval above</span><b id="limit-approval">—</b></li>
+              <li><span class="muted">Rail</span><b id="rail">—</b></li>
+            </ul>
+          </div>
+          <div class="card">
+            <div class="stat-label">Kill switch</div>
+            <div class="kill-state"><span class="dot" id="kill-dot"></span><span id="kill-state">—</span></div>
+            <button id="kill-button" class="btn btn-block" type="button">—</button>
+            <div class="muted sm" style="margin-top: 10px">Frozen: no payment is signed, even with the agent's token. Pending requests stay pending.</div>
+          </div>
+        </section>
+
+        <div class="cols">
+          <section class="card" aria-labelledby="pending-title">
+            <div class="section-head">
+              <h2 id="pending-title">Waiting for your approval</h2>
+              <span class="count-pill" id="pending-head-count"></span>
+            </div>
+            <ul id="pending-list" class="pending"></ul>
+            <div id="pending-empty" class="empty" hidden>
+              Nothing waiting. An agent asking for more than the approval line lands here.
+            </div>
+          </section>
+
+          <section class="card" aria-labelledby="test-title">
+            <div class="section-head">
+              <h2 id="test-title">Send a test request</h2>
+            </div>
+            <p class="muted sm" style="margin: 0">
+              Acts like an agent asking the guard for money. Great for a demo: 3.50 goes over the approval line and waits for you.
+            </p>
+            <form id="test-form" class="form-grid" novalidate>
+              <div class="field">
+                <label for="test-to">Pay to (address)</label>
+                <input id="test-to" type="text" class="mono" value="0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed" spellcheck="false" autocomplete="off" />
+              </div>
+              <div class="two">
+                <div class="field">
+                  <label for="test-amount">Amount</label>
+                  <input id="test-amount" type="text" class="mono" value="3.50" inputmode="decimal" autocomplete="off" />
+                </div>
+                <div class="field">
+                  <label for="test-reason">Reason (optional)</label>
+                  <input id="test-reason" type="text" value="GPU rental — 2 hours" maxlength="280" />
+                </div>
+              </div>
+              <button id="test-submit" class="btn btn-primary btn-block" type="submit">Ask the guard to pay</button>
+              <p id="test-result" class="result" hidden></p>
+            </form>
+          </section>
+        </div>
+
+        <section class="card activity" aria-labelledby="activity-title">
+          <div class="section-head">
+            <h2 id="activity-title">Activity</h2>
+            <span class="count-pill" id="activity-count"></span>
+          </div>
+          <ul id="activity-list" class="rows"></ul>
+          <div id="activity-empty" class="empty" hidden>No payment requests yet. Send one above, or let an agent ask.</div>
+          <div class="ledger-foot">
+            <span id="ledger-foot">—</span>
+            <span>Every event is hash-chained in the audit log.</span>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div id="toast" class="toast" role="status" hidden></div>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const TOKEN_KEY = "spendfuse-admin";
+      let state = null;
+      let busy = false;
+      let toastTimer = null;
+      let pollTimer = null;
+
+      const esc = (value) =>
+        String(value ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
+      const token = () => sessionStorage.getItem(TOKEN_KEY) || "";
+      const short = (value) => (value && value.length > 14 ? value.slice(0, 6) + "…" + value.slice(-4) : value || "");
+      const num = (value) => Number.parseFloat(value || "0") || 0;
+
+      function flash(message, kind = "") {
+        const el = $("toast");
+        el.textContent = message;
+        el.className = "toast " + kind;
+        el.hidden = false;
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { el.hidden = true; }, 4200);
+      }
+
+      async function api(path, options = {}) {
+        const headers = { Authorization: "Bearer " + token() };
+        if (options.body !== undefined) headers["Content-Type"] = "application/json";
+        const res = await fetch(path, { ...options, headers });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const error = new Error(body.message || "Request failed (" + res.status + ")");
+          error.status = res.status;
+          throw error;
+        }
+        return body;
+      }
+
+      function showGate(message) {
+        $("app").hidden = true;
+        $("gate").hidden = false;
+        $("gate-error").hidden = !message;
+        $("gate-error").textContent = message || "";
+        clearInterval(pollTimer);
+        pollTimer = null;
+        $("token-input").focus();
+      }
+
+      function showApp() {
+        $("gate").hidden = true;
+        $("app").hidden = false;
+        if (!pollTimer) pollTimer = setInterval(() => { if (!busy && !document.hidden) refresh(); }, 3000);
+      }
+
+      function countdown(expiresAt) {
+        if (!expiresAt) return "";
+        const ms = new Date(expiresAt).getTime() - Date.now();
+        if (ms <= 0) return "expired";
+        const total = Math.round(ms / 1000);
+        const m = Math.floor(total / 60);
+        const s = total % 60;
+        return "expires in " + m + ":" + String(s).padStart(2, "0");
+      }
+
+      function when(iso) {
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return "";
+        return d.toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+      }
+
+      function render() {
+        if (!state) return;
+        const s = state;
+        const live = s.mode === "live";
+        const symbol = s.asset.symbol;
+
+        $("mode-badge").textContent = live ? "LIVE · " + s.network : "SIMULATION";
+        $("mode-badge").className = "badge " + (live ? "badge-live" : "badge-sim");
+        $("ledger-badge").textContent = s.ledger.verified ? "ledger verified · " + s.ledger.entries : "ledger BROKEN at #" + s.ledger.brokenAt;
+        $("ledger-badge").className = "badge " + (s.ledger.verified ? "badge-ok" : "badge-bad");
+
+        const strip = $("mode-strip");
+        strip.className = "strip" + (live ? " live" : "");
+        strip.textContent = live
+          ? "Live mode on " + s.network + ": approved payments send real " + symbol + " from the guard's own wallet. The agent never holds the key."
+          : "Simulation mode: no wallet key is configured, so payments are simulated and no real money moves. Set FUSE_PRIVATE_KEY to go live.";
+
+        $("today-label").textContent = "Today's budget · " + s.day + " (UTC)";
+        $("spent-value").textContent = s.spentToday;
+        $("spent-limit").textContent = "of " + s.limits.dailyMax + " " + symbol + " daily limit";
+        const daily = num(s.limits.dailyMax);
+        const committed = num(s.committedToday);
+        const pct = daily > 0 ? Math.min(100, Math.round((committed / daily) * 100)) : 0;
+        $("spent-bar").style.width = pct + "%";
+        $("spent-bar-wrap").className = "bar" + (pct >= 80 ? " warn" : "");
+        $("spent-sub").textContent = s.pendingToday + " waiting for approval · " + s.remainingToday + " " + symbol + " free today";
+
+        $("pending-count").textContent = s.pendingCount;
+        $("pending-word").textContent = s.pendingCount === 1 ? "request" : "requests";
+        $("pending-head-count").textContent = s.pendingCount + " pending";
+
+        $("limit-per-tx").textContent = s.limits.perTransactionMax + " " + symbol;
+        $("limit-approval").textContent = s.limits.approvalAbove === null ? "never (not recommended)" : s.limits.approvalAbove + " " + symbol;
+        $("rail").textContent = symbol + " on " + s.network;
+
+        $("kill-dot").className = "dot" + (s.frozen ? " frozen" : "");
+        $("kill-state").textContent = s.frozen ? "SPENDING IS FROZEN" : "Spending is live";
+        const killBtn = $("kill-button");
+        killBtn.textContent = s.frozen ? "Resume spending" : "Freeze all spending";
+        killBtn.className = "btn btn-block " + (s.frozen ? "btn-approve" : "btn-danger");
+
+        const list = $("pending-list");
+        list.innerHTML = "";
+        $("pending-empty").hidden = s.pending.length > 0;
+        for (const p of s.pending) {
+          const li = document.createElement("li");
+          li.className = "request";
+          li.dataset.id = p.id;
+          li.innerHTML =
+            '<div class="request-top">' +
+              '<div><div class="request-amount">' + esc(p.amount) + ' <small>' + esc(p.asset) + '</small></div>' +
+              '<div class="request-meta">' + esc(p.agent) + " · " + esc(when(p.requestedAt)) + " · " + esc(countdown(p.expiresAt)) + "</div></div>" +
+              '<div class="request-meta">' + esc(p.id) + "</div>" +
+            "</div>" +
+            (p.reason ? '<p class="request-reason">' + esc(p.reason) + "</p>" : "") +
+            '<p class="request-to" style="margin: 6px 0 0">to ' + esc(p.to) + "</p>" +
+            '<div class="request-actions">' +
+              '<button class="btn btn-approve btn-sm" type="button" data-action="approve" data-id="' + esc(p.id) + '">Approve and pay</button>' +
+              '<button class="btn btn-deny btn-sm" type="button" data-action="deny" data-id="' + esc(p.id) + '">Deny</button>' +
+            "</div>";
+          list.appendChild(li);
+        }
+
+        const rows = $("activity-list");
+        rows.innerHTML = "";
+        $("activity-empty").hidden = s.recent.length > 0;
+        $("activity-count").textContent = s.recent.length === 1 ? "1 request" : s.recent.length + " requests";
+        for (const r of s.recent) {
+          const li = document.createElement("li");
+          li.className = "row";
+          const label = r.status === "settled" ? (r.simulated ? "SIMULATED" : "PAID") : r.status.toUpperCase();
+          const side =
+            r.txHash && s.asset.explorerTx && !r.simulated
+              ? '<a href="' + esc(s.asset.explorerTx + r.txHash) + '" target="_blank" rel="noopener noreferrer">tx ' + esc(short(r.txHash)) + " ↗</a>"
+              : r.txHash
+                ? "<span>" + esc(short(r.txHash)) + "</span>"
+                : "";
+          const detail = r.denyMessage ? '<div class="row-sub">' + esc(r.denyMessage) + "</div>" : "";
+          li.innerHTML =
+            '<div><span class="pill pill-' + esc(r.status) + '">' + esc(label) + "</span></div>" +
+            '<div class="row-main">' +
+              '<div class="row-title"><span class="amt">' + esc(r.amount) + " " + esc(r.asset) + "</span> → " + esc(r.agent) + "</div>" +
+              '<div class="row-sub"><code>' + esc(r.to) + "</code>" + (r.reason ? " · " + esc(r.reason) : "") + "</div>" +
+              detail +
+            "</div>" +
+            '<div class="row-side">' + esc(when(r.requestedAt)) + "<br>" + side + "</div>";
+          rows.appendChild(li);
+        }
+
+        $("ledger-foot").textContent = s.ledger.verified
+          ? "Audit log intact: " + s.ledger.entries + " entries, hash chain verified ✓"
+          : "Audit log BROKEN at entry #" + s.ledger.brokenAt + " — investigate before trusting it.";
+      }
+
+      async function refresh() {
+        try {
+          state = await api("/api/status");
+          showApp();
+          render();
+        } catch (error) {
+          if (error.status === 401) {
+            showGate("That token was not accepted. Check your terminal for the admin token.");
+          } else if (!busy) {
+            flash(error.message, "err");
+          }
+        }
+      }
+
+      $("gate-form").addEventListener("submit", (event) => {
+        event.preventDefault();
+        const value = $("token-input").value.trim();
+        if (!value) {
+          $("gate-error").textContent = "Paste the admin token first.";
+          $("gate-error").hidden = false;
+          return;
+        }
+        sessionStorage.setItem(TOKEN_KEY, value);
+        refresh();
+      });
+
+      $("lock").addEventListener("click", () => {
+        sessionStorage.removeItem(TOKEN_KEY);
+        $("token-input").value = "";
+        showGate("");
+      });
+
+      $("pending-list").addEventListener("click", async (event) => {
+        const button = event.target.closest("button[data-action]");
+        if (!button || busy) return;
+        const id = button.dataset.id;
+        const action = button.dataset.action;
+        busy = true;
+        button.disabled = true;
+        try {
+          const res = await api("/api/admin/approvals/" + encodeURIComponent(id), {
+            method: "POST",
+            body: JSON.stringify({ decision: action === "approve" ? "approve" : "deny" }),
+          });
+          if (res.status === "settled") flash("Approved and paid ✓" + (res.simulated ? " (simulated)" : ""), "ok");
+          else if (res.status === "failed") flash("Approved, but the payment failed: " + (res.denyMessage || "unknown error"), "err");
+          else if (res.status === "denied") flash("Denied. The agent gets a clear no.", "ok");
+        } catch (error) {
+          flash(error.message, "err");
+        } finally {
+          busy = false;
+          await refresh();
+        }
+      });
+
+      $("kill-button").addEventListener("click", async () => {
+        if (!state || busy) return;
+        busy = true;
+        try {
+          const res = await api("/api/admin/kill", { method: "POST", body: JSON.stringify({ on: !state.frozen }) });
+          state = res;
+          render();
+          flash(res.frozen ? "Kill switch on: all spending is frozen." : "Kill switch off: spending is live again.", res.frozen ? "err" : "ok");
+        } catch (error) {
+          flash(error.message, "err");
+        } finally {
+          busy = false;
+        }
+      });
+
+      $("test-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (busy) return;
+        const result = $("test-result");
+        result.hidden = true;
+        result.className = "result";
+        busy = true;
+        $("test-submit").disabled = true;
+        try {
+          const res = await api("/api/payments", {
+            method: "POST",
+            body: JSON.stringify({
+              to: $("test-to").value.trim(),
+              amount: $("test-amount").value.trim(),
+              reason: $("test-reason").value.trim(),
+            }),
+          });
+          if (res.status === "settled") {
+            result.textContent = "Paid ✓ " + (res.simulated ? "(simulated) " : "") + "tx " + short(res.txHash);
+            result.className = "result ok";
+          } else if (res.status === "pending") {
+            result.textContent = "Over the approval line: waiting for your yes or no above.";
+            result.className = "result wait";
+          } else if (res.status === "failed") {
+            result.textContent = "The payment failed: " + (res.denyMessage || "unknown error");
+            result.className = "result err";
+          } else {
+            result.textContent = "Denied: " + (res.denyMessage || res.denyReason || "not allowed");
+            result.className = "result err";
+          }
+          result.hidden = false;
+        } catch (error) {
+          result.textContent = error.message;
+          result.className = "result err";
+          result.hidden = false;
+        } finally {
+          busy = false;
+          $("test-submit").disabled = false;
+          await refresh();
+        }
+      });
+
+      if (token()) refresh();
+      else showGate("");
+    </script>
+  </body>
+</html>

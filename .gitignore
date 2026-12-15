@@ -1,0 +1,14 @@
+# dependencies
+/node_modules
+
+# local secrets and live data never leave this computer
+.env
+.env.*
+!.env.example
+/data
+/policy.json
+*.tsbuildinfo
+.DS_Store
+npm-debug.log*
+/coverage
+/.shots

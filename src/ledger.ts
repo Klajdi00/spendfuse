@@ -1,0 +1,144 @@
+// The audit log: an append-only JSONL file where every line is hash-chained
+// to the one before it. Each event is one decision or outcome (requested,
+// pending, approved, denied, settled, failed, expired, kill switch). Change
+// or drop any line and verifyLedger() says exactly where the chain breaks.
+
+import { createHash, randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
+import type { DenyReason } from "./policy.ts";
+
+export type LedgerEvent =
+  | {
+      type: "payment_requested";
+      id: string;
+      at: string;
+      agent: string;
+      to: string;
+      amount: string;
+      reason: string;
+    }
+  | {
+      type: "payment_denied";
+      id: string;
+      at: string;
+      reason: DenyReason;
+      message: string;
+    }
+  | { type: "payment_pending"; id: string; at: string; expiresAt: string }
+  | {
+      type: "payment_settled";
+      id: string;
+      at: string;
+      txHash: string;
+      simulated: boolean;
+    }
+  | { type: "payment_failed"; id: string; at: string; error: string }
+  | { type: "approval_approved"; id: string; at: string }
+  | { type: "approval_denied"; id: string; at: string }
+  | { type: "approval_expired"; id: string; at: string }
+  | { type: "kill_switch"; at: string; on: boolean; by: string };
+
+export interface LedgerEntry {
+  seq: number;
+  prev: string;
+  event: LedgerEvent;
+  hash: string;
+}
+
+export class LedgerError extends Error {}
+
+export const GENESIS = "0".repeat(64);
+
+/** JSON with object keys sorted: the same event always hashes the same. */
+export function canonical(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((k) => record[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonical(record[k])}`).join(",")}}`;
+}
+
+export function hashEntry(seq: number, prev: string, event: LedgerEvent): string {
+  return createHash("sha256")
+    .update(`${seq}\n${prev}\n${canonical(event)}`)
+    .digest("hex");
+}
+
+export function readLedger(file: string): LedgerEntry[] {
+  if (!existsSync(file)) return [];
+  const text = readFileSync(file, "utf8");
+  const entries: LedgerEntry[] = [];
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let parsed: LedgerEntry;
+    try {
+      parsed = JSON.parse(line) as LedgerEntry;
+    } catch {
+      throw new LedgerError(`Ledger line ${i + 1} is not valid JSON; refusing to continue.`);
+    }
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      typeof parsed.seq !== "number" ||
+      typeof parsed.prev !== "string" ||
+      typeof parsed.hash !== "string" ||
+      !parsed.event ||
+      typeof parsed.event.type !== "string"
+    ) {
+      throw new LedgerError(`Ledger line ${i + 1} is not a ledger entry; refusing to continue.`);
+    }
+    entries.push(parsed);
+  }
+  return entries;
+}
+
+/** Adds events to the chain and to the file; returns the new entries. */
+export function appendEvents(file: string, events: LedgerEvent[]): LedgerEntry[] {
+  if (events.length === 0) return [];
+  const existing = readLedger(file);
+  const last = existing.at(-1);
+  let seq = last?.seq ?? 0;
+  let prev = last?.hash ?? GENESIS;
+  const added: LedgerEntry[] = [];
+  const lines: string[] = [];
+  for (const event of events) {
+    seq += 1;
+    const entry: LedgerEntry = { seq, prev, event, hash: hashEntry(seq, prev, event) };
+    prev = entry.hash;
+    added.push(entry);
+    lines.push(JSON.stringify(entry));
+  }
+  mkdirSync(dirname(file), { recursive: true });
+  appendFileSync(file, lines.join("\n") + "\n", "utf8");
+  return added;
+}
+
+export type VerifyResult =
+  | { ok: true; entries: number }
+  | { ok: false; seq: number; problem: string };
+
+/** Checks the whole chain: numbering, links and hashes. */
+export function verifyLedger(entries: LedgerEntry[]): VerifyResult {
+  let prev = GENESIS;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.seq !== i + 1) {
+      return { ok: false, seq: entry.seq, problem: `expected entry ${i + 1}` };
+    }
+    if (entry.prev !== prev) {
+      return { ok: false, seq: entry.seq, problem: "does not link to the entry before it" };
+    }
+    if (entry.hash !== hashEntry(entry.seq, entry.prev, entry.event)) {
+      return { ok: false, seq: entry.seq, problem: "was changed after it was written" };
+    }
+    prev = entry.hash;
+  }
+  return { ok: true, entries: entries.length };
+}
+
+export const newRequestId = () => `pay_${randomBytes(6).toString("hex")}`;
