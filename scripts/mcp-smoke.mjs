@@ -70,6 +70,9 @@ const transport = new StdioClientTransport({
 
 const client = new Client({ name: "spendfuse-smoke", version: "0.1.0" });
 await client.connect(transport);
+// Fresh ids per run: an id already in the ledger is answered from it (and a
+// different URL for the same id is refused), so a new run needs new ids.
+const runId = Date.now().toString(36);
 
 const tools = await client.listTools();
 console.log("tools:", tools.tools.map((t) => t.name).join(", "));
@@ -90,7 +93,7 @@ const payResult = await client.callTool({
     to: PAY_TO,
     amount: "0.50",
     reason: "MCP smoke test",
-    request_id: "mcp-smoke-1",
+    request_id: `mcp-smoke-${runId}`,
   },
 });
 const paid = JSON.parse(payResult.content[0].text);
@@ -107,7 +110,7 @@ const again = await client.callTool({
     to: PAY_TO,
     amount: "0.50",
     reason: "MCP smoke test",
-    request_id: "mcp-smoke-1",
+    request_id: `mcp-smoke-${runId}`,
   },
 });
 const replay = JSON.parse(again.content[0].text);
@@ -128,7 +131,7 @@ console.log("pay 9:", { status: big.status, reason: big.denyReason, message: big
 // x402: fetch a URL that asks for 0.50 USDC; the guard pays it automatically.
 const x402Result = await client.callTool({
   name: "fetch_paid_url",
-  arguments: { url: mockUrl, reason: "MCP x402 smoke test", request_id: "mcp-x402-1" },
+  arguments: { url: mockUrl, reason: "MCP x402 smoke test", request_id: `mcp-x402-${runId}` },
 });
 const x402 = JSON.parse(x402Result.content[0].text);
 console.log("fetch_paid_url:", {

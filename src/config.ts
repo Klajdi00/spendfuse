@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Hex } from "viem";
 import type { Payer } from "./payer.ts";
-import { SimulationPayer, ViemPayer } from "./payer.ts";
+import { SimulationPayer, VaultPayer, ViemPayer } from "./payer.ts";
 import { parsePolicy, type Policy } from "./policy.ts";
 
 export interface Config {
@@ -23,6 +23,8 @@ export interface Config {
   live: boolean;
   /** True when the tokens are the built-in development defaults. */
   devTokens: boolean;
+  /** Set in vault mode: the SpendVault contract enforcing the limits on-chain. */
+  vaultAddress: string | null;
 }
 
 export const DEV_AGENT_TOKEN = "dev-agent-token";
@@ -40,10 +42,51 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const ledgerFile = resolve(dataDir, "ledger.jsonl");
 
   const key = env.FUSE_PRIVATE_KEY?.trim();
+  const vaultRaw = env.FUSE_VAULT_ADDRESS?.trim();
+  const ownerKey = env.FUSE_VAULT_OWNER_KEY?.trim();
+  const KEY_SHAPE = /^0x[0-9a-fA-F]{64}$/;
   let payer: Payer;
   let live = false;
-  if (key) {
-    if (!/^0x[0-9a-fA-F]{64}$/.test(key)) {
+  let vaultAddress: string | null = null;
+  if (vaultRaw) {
+    if (!/^0x[0-9a-fA-F]{40}$/.test(vaultRaw)) {
+      throw new Error(
+        "FUSE_VAULT_ADDRESS must be the SpendVault contract address (0x and 40 hex characters).",
+      );
+    }
+    if (!key) {
+      throw new Error(
+        "Vault mode needs FUSE_PRIVATE_KEY: the guard's operator key for SpendVault.pay.",
+      );
+    }
+    if (!KEY_SHAPE.test(key)) {
+      throw new Error(
+        "FUSE_PRIVATE_KEY must be a 0x-prefixed 32-byte hex private key.",
+      );
+    }
+    if (ownerKey && !KEY_SHAPE.test(ownerKey)) {
+      throw new Error(
+        "FUSE_VAULT_OWNER_KEY must be a 0x-prefixed 32-byte hex private key.",
+      );
+    }
+    payer = new VaultPayer({
+      operatorKey: key as Hex,
+      ownerKey: ownerKey ? (ownerKey as Hex) : undefined,
+      rpcUrl: env.FUSE_RPC_URL,
+      chainId: policy.asset.chainId,
+      vaultAddress: vaultRaw as `0x${string}`,
+      symbol: policy.asset.symbol,
+      decimals: policy.asset.decimals,
+    });
+    live = true;
+    vaultAddress = vaultRaw;
+  } else if (key) {
+    if (ownerKey) {
+      throw new Error(
+        "FUSE_VAULT_OWNER_KEY is only used together with FUSE_VAULT_ADDRESS.",
+      );
+    }
+    if (!KEY_SHAPE.test(key)) {
       throw new Error(
         "FUSE_PRIVATE_KEY must be a 0x-prefixed 32-byte hex private key.",
       );
@@ -56,6 +99,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     });
     live = true;
   } else {
+    if (ownerKey) {
+      throw new Error(
+        "FUSE_VAULT_OWNER_KEY is only used together with FUSE_VAULT_ADDRESS.",
+      );
+    }
     payer = new SimulationPayer();
   }
 
@@ -99,5 +147,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     adminToken,
     live,
     devTokens,
+    vaultAddress,
   };
 }

@@ -22,6 +22,14 @@ server.listen(config.port, config.host, () => {
     `  policy:   ${config.policy.asset.symbol} on ${config.policy.asset.network} · per payment ≤ ${limits.perTransactionMax} · per day ≤ ${limits.dailyMax} · approval above ${limits.approvalAbove ?? "never"}`,
   );
   console.log(`  ledger:   ${config.ledgerFile}`);
+  if (config.vaultAddress) {
+    console.log(
+      `  vault:    ${config.vaultAddress} — on-chain limits enforced by the SpendVault contract`,
+    );
+    console.log(
+      `  owner key for approvals: ${config.payer.mode === "live" && "ownerConfigured" in config.payer && config.payer.ownerConfigured ? "configured" : "NOT configured (approvals above the line will fail)"}`,
+    );
+  }
   if (config.devTokens) {
     console.log(
       `  dev tokens (simulation only): admin=${DEV_ADMIN_TOKEN} agent=${DEV_AGENT_TOKEN}`,

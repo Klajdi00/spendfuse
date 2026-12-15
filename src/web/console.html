@@ -403,7 +403,9 @@
         const strip = $("mode-strip");
         strip.className = "strip" + (live ? " live" : "");
         strip.textContent = live
-          ? "Live mode on " + s.network + ": approved payments send real " + symbol + " from the guard's own wallet. The agent never holds the key."
+          ? (s.vaultAddress
+              ? "Live mode on " + s.network + ": funds sit in SpendVault " + short(s.vaultAddress) + " — caps, pause and lists are enforced on-chain; approvals pay from the owner key."
+              : "Live mode on " + s.network + ": approved payments send real " + symbol + " from the guard's own wallet. The agent never holds the key.")
           : "Simulation mode: no wallet key is configured, so payments are simulated and no real money moves. Set FUSE_PRIVATE_KEY to go live.";
 
         $("today-label").textContent = "Today's budget · " + s.day + " (UTC)";

@@ -118,6 +118,8 @@ export interface StatusView {
   allowRecipients: string[];
   denyRecipients: string[];
   allowHosts: string[];
+  /** Set in vault mode: the SpendVault contract holding the funds (limits enforced on-chain). */
+  vaultAddress: string | null;
   ledger: { entries: number; verified: boolean; brokenAt: number | null };
   pending: RequestView[];
   recent: RequestView[];
@@ -329,9 +331,15 @@ export class GuardEngine {
     to: string,
     amount: bigint,
     memo: string,
+    /** True when a person approved it: vault mode pays from the owner key (ownerPay). */
+    approved: boolean,
   ): Promise<void> {
     try {
-      const result = await this.payer.pay({ requestId: id, to, amount, memo });
+      const instruction = { requestId: id, to, amount, memo };
+      const result =
+        approved && this.payer.payApproved
+          ? await this.payer.payApproved(instruction)
+          : await this.payer.pay(instruction);
       appendEvents(this.ledgerFile, [
         {
           type: "payment_settled",
@@ -457,7 +465,7 @@ export class GuardEngine {
 
       // Allowed: record the request, then pay.
       appendEvents(this.ledgerFile, [requested]);
-      await this.settle(id, input.to, amount, reason);
+      await this.settle(id, input.to, amount, reason, false);
       return this.viewOf(this.load(this.now().toISOString()), id);
     });
   }
@@ -918,7 +926,7 @@ export class GuardEngine {
       if (record.rail === "x402") {
         await this.completeApprovedX402(id, record);
       } else {
-        await this.settle(id, record.to, record.amount, record.reason);
+        await this.settle(id, record.to, record.amount, record.reason, true);
       }
       return this.viewOf(this.load(this.now().toISOString()), id);
     });
@@ -993,6 +1001,7 @@ export class GuardEngine {
       allowRecipients: [...this.policy.allowRecipients],
       denyRecipients: [...this.policy.denyRecipients],
       allowHosts: [...this.policy.allowHosts],
+      vaultAddress: this.payer.vaultAddress ?? null,
       ledger: {
         entries: entries.length,
         verified: verify.ok,

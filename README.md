@@ -27,11 +27,19 @@ SpendFuse sits between any AI agent and the money:
 - **Two rails, one policy:** direct ERC-20 transfers to an address, and
   **x402 payments** (exact scheme, EIP-3009 `transferWithAuthorization`) to
   any paid URL.
+- **On-chain enforced limits (SpendVault contract):** in vault mode the money
+  sits in a contract, not in a hot wallet. The contract itself refuses a
+  payment above the per-payment cap, above the daily cap, to a denied or
+  unlisted address, or while paused — even if the guard's operator key is
+  used directly and the guard is bypassed. Verified on a real EVM in
+  `node scripts/vault-live-test.mjs`.
 
 > **Status: early MVP.** Runs in **simulation mode** by default (no key, no
 > real money moves: transfers and x402 signatures are simulated). **Live
 > mode** (one env key) sends real USDC transfers and signs real EIP-3009
-> x402 payments on Base and Base Sepolia. See [Roadmap](#roadmap).
+> x402 payments on Base and Base Sepolia. **Vault mode**
+> (`FUSE_VAULT_ADDRESS`) puts the money in the `SpendVault` contract with the
+> hard limits enforced on-chain. See [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -54,9 +62,13 @@ Open **http://127.0.0.1:3300/**, paste the admin token, and you are in the
 console.
 
 ```bash
-npm test          # 85 tests: money, policy, ledger, engine, x402, HTTP API, config
+npm test          # 86 Vitest tests: money, policy, ledger, engine, x402, HTTP API, config
 npm run typecheck
-node scripts/mcp-smoke.mjs   # with the guard running: a real MCP client end to end
+node scripts/mcp-smoke.mjs        # with the guard running: a real MCP client end to end
+
+# On-chain limits (needs Foundry: forge + anvil):
+cd contracts && forge test        # 17 Solidity tests of the SpendVault contract
+cd .. && node scripts/vault-live-test.mjs   # live test: Anvil + real guard + real transactions
 ```
 
 ## Try it without an agent
@@ -142,6 +154,85 @@ script. Real x402 purchases need live mode (a funded key).
 Only one payment option is used per call, and only the guard's own token on
 its own chain. The agent never sees the challenge's signing key or the
 wallet key: it just gets the answer or a clear no.
+
+## On-chain enforced limits: the SpendVault contract
+
+In EOA mode the off-chain guard enforces the policy before signing; someone
+with the guard host or its key could bypass it. **Vault mode** moves the
+enforcement itself on-chain:
+
+- The USDC sits in **`SpendVault`** (`contracts/src/SpendVault.sol`), not in
+  a hot wallet. Two keys:
+  - **operator** — the guard's key. It can call `pay(to, amount, ref)` only
+    inside every rule; above the approval line the contract refuses it.
+  - **owner** — a person / treasury / multisig. It sets the policy, pauses
+    everything (on-chain kill switch), manages both lists, can sweep the
+    funds, and is the only one who can call `ownerPay(to, amount, ref)`
+    (the human approval) — still inside the per-payment and daily caps.
+- The contract refuses, in order: paused · bad recipient · zero amount ·
+  denylisted · not on a non-empty allowlist · above the per-payment cap ·
+  above the daily cap (settled today by UTC day, UTC = `block.timestamp / 86400`) ·
+  above the approval line for the operator. Custom errors name the rule
+  (`VaultPaused`, `RecipientDenied`, `RecipientNotAllowed`,
+  `OverPerTransactionCap`, `OverDailyCap`, `ApprovalRequired`,
+  `TransferFailed`, …).
+- `ref` in every payment is `keccak256(requestId)`, so each on-chain `Paid`
+  event matches one ledger entry.
+- `today()` gives the day and the amount spent that day on-chain, in case the
+  guard's own ledger and the chain ever need comparing.
+
+**Guard in vault mode** (`FUSE_VAULT_ADDRESS` + `FUSE_PRIVATE_KEY` as the
+operator key, optional `FUSE_VAULT_OWNER_KEY`):
+
+- Automatic payments (within the approval line): the guard's operator key
+  calls `SpendVault.pay(...)`.
+- Above the line: the request waits as pending. When an admin approves in
+  the console, the guard calls `SpendVault.ownerPay(...)` with the owner key
+  (if `FUSE_VAULT_OWNER_KEY` is not set, that approval fails with a clear
+  message and nothing is paid; the owner can call `ownerPay` directly).
+- A refusal by the contract (e.g. the owner paused it on-chain) is simulated
+  first, so it costs no gas, and is recorded in the ledger as `failed` with
+  the contract's reason in plain words (`on-chain: the SpendVault is
+  paused…`), counted as **not** spent.
+- x402 payments are not available in vault mode yet (EIP-3009 needs a wallet
+  that can sign for its own USDC balance; a contract vault would need
+  ERC-1271/smart-account support). Use EOA mode for x402.
+
+**Proof: `node scripts/vault-live-test.mjs`** starts Anvil (a real EVM, chain
+id 84532), deploys `MockUSDC` + `SpendVault`, funds the vault, and runs 31
+checks with throwaway test keys: with the operator key alone (guard
+bypassed), a payment over the per-payment cap, over the approval line, over
+the daily cap, to an unlisted address or while paused is refused by the
+contract; then the real guard in vault mode pays 1 USDC automatically, holds
+3 USDC for approval, pays it via `ownerPay`, gets a guard-allowed payment
+stopped by the owner's on-chain pause, reaches the 8 USDC daily cap, stops
+the next one, and every ledger settlement matches a real on-chain
+transaction and a `Paid` event. All 31 pass.
+
+**Deploying to Base Sepolia** (needs a little Base Sepolia ETH for gas and
+testnet USDC; testnet USDC is `0x036CbD53842c5426634e7929541eC2318f3dCF7e`,
+chain id 84532):
+
+```bash
+cd contracts
+forge create src/SpendVault.sol:SpendVault \
+  --rpc-url https://sepolia.base.org \
+  --private-key "$DEPLOYER_KEY" \
+  --broadcast \
+  --constructor-args 0x036CbD53842c5426634e7929541eC2318f3dCF7e \
+    "$OWNER_ADDRESS" "$OPERATOR_ADDRESS" 5000000 8000000 2000000
+# amounts are base units: 5 / 8 / 2 USDC (6 decimals)
+```
+
+Then send testnet USDC to the vault address and start the guard with
+`FUSE_VAULT_ADDRESS`, `FUSE_PRIVATE_KEY` (operator), `FUSE_VAULT_OWNER_KEY`
+(owner) and `FUSE_AGENT_TOKEN` / `FUSE_ADMIN_TOKEN`. Base mainnet works the
+same way with chain id 8453 and real USDC — start with a small float.
+
+> The vault contract is small and covered by tests, but it has **not been
+> audited**. The owner key in the guard's environment is for the demo; in
+> production the owner should be a hardware wallet or multisig calling
+> `setPolicy`, `setPaused` and `ownerPay` directly.
 
 ## Connect an agent over MCP
 
@@ -266,8 +357,10 @@ float in it.
 | `FUSE_DATA_DIR` | `data` | Where `ledger.jsonl` and `x402-responses/` are kept |
 | `FUSE_PORT` | `3300` | HTTP port |
 | `FUSE_HOST` | `127.0.0.1` | Bind address |
-| `FUSE_PRIVATE_KEY` | unset | Wallet key; set = live mode |
+| `FUSE_PRIVATE_KEY` | unset | Wallet key; set = live mode (in vault mode: the operator key) |
 | `FUSE_RPC_URL` | chain default | Optional RPC in live mode |
+| `FUSE_VAULT_ADDRESS` | unset | SpendVault contract address; set = vault mode (on-chain limits) |
+| `FUSE_VAULT_OWNER_KEY` | unset | Vault mode: owner key for `ownerPay` approvals above the line |
 | `FUSE_AGENT_TOKEN` | dev default in simulation | Token the agent gets |
 | `FUSE_ADMIN_TOKEN` | dev default in simulation | Token for the console / approvals |
 | `FUSE_URL` (MCP) | `http://127.0.0.1:3300` | Guard address for `src/mcp.ts` |
@@ -318,15 +411,19 @@ authorization is a bearer cheque for the exact amount, payTo and time window
 signed; if the network fails after it was sent, the payment may still settle
 (recorded as failed and counted against the daily cap).
 
-**On-chain enforcement is the next step:** today the caps are enforced by
-the guard process before it signs. A smart-account (ERC-4337) version where
-the limit is enforced by a contract the agent can't talk around is on the
-roadmap.
+**On-chain enforcement (vault mode):** set `FUSE_VAULT_ADDRESS` and the hard
+limits are enforced by the `SpendVault` contract itself, so a compromised
+guard process or a leaked operator key cannot exceed them, pause the vault
+or pay unlisted recipients. In that mode the owner key (in the guard's env
+for the demo, ideally a hardware wallet/multisig in production) is the
+trusted root; the operator key alone is not.
 
 ## Roadmap
 
 - [x] **x402 rail**: pay an HTTP 402 API call directly (EIP-3009 `transferWithAuthorization`), same policy, approvals and ledger
-- [ ] **On-chain session keys / smart account module** so limits hold even if the guard is down
+- [x] **On-chain enforced limits**: the `SpendVault` contract (per-payment cap, daily cap, lists, pause, owner approvals) used by the guard in vault mode
+- [ ] x402 paid from a smart account / vault (ERC-1271 / ERC-4337 session keys), so x402 works in vault mode too
+- [ ] Owner approvals signed by the human's own wallet in the console (no owner key in the guard's environment)
 - [ ] Webhooks / Telegram approval buttons (Approve / Deny on the phone)
 - [ ] Per-agent budgets and several agents, each with its own token and limits
 - [ ] Human approval for new recipients (not a hard deny)
@@ -337,9 +434,12 @@ roadmap.
 ## Stack
 
 Node.js + TypeScript, no web framework (Node's `http`), viem for the live
-wallet and EIP-712 signatures, `@modelcontextprotocol/sdk` for MCP, Zod for
-tool schemas, Vitest. State = one hash-chained JSONL ledger, plus one JSON
-file per stored x402 answer; no database.
+wallet, EIP-712 signatures and the on-chain vault calls,
+`@modelcontextprotocol/sdk` for MCP, Zod for tool schemas, Vitest; the
+`SpendVault` contract in Solidity 0.8.24 with Foundry (Forge) tests. State
+= one hash-chained JSONL ledger, plus one JSON file per stored x402 answer;
+no database. On-chain: the funds live in the vault contract, not in a
+database or a hot wallet.
 
 ## Licence
 

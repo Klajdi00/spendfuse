@@ -54,6 +54,7 @@ async function start(over: Partial<Config> = {}): Promise<Running> {
     adminToken: ADMIN,
     live: false,
     devTokens: false,
+    vaultAddress: null,
     ...over,
   };
   const { server } = createGuardServer(config);

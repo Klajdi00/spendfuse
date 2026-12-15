@@ -86,6 +86,56 @@ describe("loadConfig", () => {
     expect(config.devTokens).toBe(false);
   });
 
+  it("goes live in vault mode with an operator key, an optional owner key and a vault address", () => {
+    const { dir, policyPath } = fixture();
+    const VAULT = "0x1111111111111111111111111111111111111111";
+    const tokens = {
+      FUSE_AGENT_TOKEN: "agent-token-1234567890",
+      FUSE_ADMIN_TOKEN: "admin-token-1234567890",
+    };
+    const base = {
+      FUSE_POLICY: policyPath,
+      FUSE_DATA_DIR: dir,
+      FUSE_VAULT_ADDRESS: VAULT,
+      ...tokens,
+    };
+    expect(() => loadConfig(base)).toThrow(/Vault mode needs FUSE_PRIVATE_KEY/);
+    expect(() =>
+      loadConfig({ ...base, FUSE_VAULT_ADDRESS: "0x123", FUSE_PRIVATE_KEY: KEY }),
+    ).toThrow(/FUSE_VAULT_ADDRESS must be/);
+    expect(() =>
+      loadConfig({ ...base, FUSE_PRIVATE_KEY: "not-a-key" }),
+    ).toThrow(/32-byte hex private key/);
+    expect(() =>
+      loadConfig({ ...base, FUSE_PRIVATE_KEY: KEY, FUSE_VAULT_OWNER_KEY: "nope" }),
+    ).toThrow(/FUSE_VAULT_OWNER_KEY must be/);
+
+    const operatorOnly = loadConfig({ ...base, FUSE_PRIVATE_KEY: KEY });
+    expect(operatorOnly.live).toBe(true);
+    expect(operatorOnly.vaultAddress).toBe(VAULT);
+    expect(operatorOnly.payer.mode).toBe("live");
+    expect(operatorOnly.payer.rail).toBe("vault");
+    expect(operatorOnly.payer.vaultAddress).toBe(VAULT);
+    expect(operatorOnly.payer.network).toBe("Base Sepolia");
+    expect(operatorOnly.payer.ownerConfigured).toBe(false);
+
+    const withOwner = loadConfig({
+      ...base,
+      FUSE_PRIVATE_KEY: KEY,
+      FUSE_VAULT_OWNER_KEY: "0x" + "b".repeat(64),
+    });
+    expect(withOwner.payer.ownerConfigured).toBe(true);
+
+    // The owner key alone means nothing without a vault.
+    expect(() =>
+      loadConfig({
+        FUSE_POLICY: policyPath,
+        FUSE_DATA_DIR: dir,
+        FUSE_VAULT_OWNER_KEY: "0x" + "b".repeat(64),
+      }),
+    ).toThrow(/only used together with FUSE_VAULT_ADDRESS/);
+  });
+
   it("refuses a missing policy, a bad key, equal tokens and a bad port", () => {
     const { dir, policyPath } = fixture();
     expect(() =>

@@ -12,3 +12,7 @@
 npm-debug.log*
 /coverage
 /.shots
+
+# Foundry build output
+/contracts/out
+/contracts/cache
