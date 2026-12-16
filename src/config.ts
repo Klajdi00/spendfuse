@@ -25,6 +25,11 @@ export interface Config {
   devTokens: boolean;
   /** Set in vault mode: the SpendVault contract enforcing the limits on-chain. */
   vaultAddress: string | null;
+  /**
+   * x402 rail: may the guard fetch private and local network addresses?
+   * On in simulation mode; off in live mode unless FUSE_X402_ALLOW_PRIVATE=1.
+   */
+  allowPrivateNetwork: boolean;
 }
 
 export const DEV_AGENT_TOKEN = "dev-agent-token";
@@ -135,6 +140,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error(`FUSE_PORT must be a port number; got ${JSON.stringify(portRaw)}.`);
   }
   const host = env.FUSE_HOST ?? "127.0.0.1";
+  const allowPrivateRaw = env.FUSE_X402_ALLOW_PRIVATE?.trim() ?? "";
+  if (allowPrivateRaw !== "" && allowPrivateRaw !== "0" && allowPrivateRaw !== "1") {
+    throw new Error("FUSE_X402_ALLOW_PRIVATE must be 1 (allow) or 0 (refuse).");
+  }
+  const allowPrivateNetwork =
+    allowPrivateRaw === "1" || (allowPrivateRaw === "" && !live);
 
   return {
     port,
@@ -148,5 +159,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     live,
     devTokens,
     vaultAddress,
+    allowPrivateNetwork,
   };
 }

@@ -17,7 +17,9 @@ SpendFuse sits between any AI agent and the money:
 - **Human approval** — payments above a line wait for a person to click
   **Approve and pay** (or Deny) in the console; they expire on their own.
 - **Kill switch** — one button freezes every payment instantly, including
-  pending approvals.
+  pending approvals. It never waits behind a payment in progress: it is
+  written at once, and every payment checks it again right before money
+  moves.
 - **Audit log** — every request, decision and outcome in an append-only
   hash-chained ledger; edit any line and verification says exactly where.
 - **MCP server** — agents call the guard as Model Context Protocol tools
@@ -64,7 +66,7 @@ Open **http://127.0.0.1:3300/**, paste the admin token, and you are in the
 console.
 
 ```bash
-npm test          # 93 Vitest tests: money, policy, ledger, engine, x402, HTTP API, config
+npm test          # 102 Vitest tests: money, policy, ledger, engine, x402, HTTP API, config, network guard
 npm run typecheck
 node scripts/mcp-smoke.mjs        # with the guard running: a real MCP client end to end
 
@@ -122,7 +124,13 @@ script. Real x402 purchases need live mode (a funded key).
 
 1. The guard asks the URL once **without paying**. If the answer is not 402,
    it returns the answer untouched (`payment: null`) — no payment, no ledger
-   entry.
+   entry. Before any contact: a host outside a non-empty `allowHosts` is
+   refused (`403 host_not_allowed`, nothing fetched). In live mode, addresses
+   on a private or local network (localhost, 10.x, 192.168.x, cloud metadata
+   169.254.169.254, IPv6 private ranges…) are refused too, checked on the
+   address actually connected to, so a DNS name that points there is caught.
+   Redirects are followed one hop at a time (5 at most), each hop checked
+   again the same way.
 2. On 402, the guard reads the **x402 v2** `PAYMENT-REQUIRED` header (or a
    v2 JSON body) and picks the first option it can pay: scheme `exact`,
    network `eip155:<your chain>`, your token address, EIP-3009 transfer
@@ -361,9 +369,9 @@ step 7. "Today" is the UTC day of the request.
   integer base units (no floating point).
 - `allowRecipients: []` means anyone not denied may be paid; once non-empty,
   only those addresses may be paid. `denyRecipients` always wins.
-- `allowHosts: []` means any https host may be fetched for x402; once
-  non-empty (e.g. `["api.example.com"]`), only those hosts (and redirects to
-  them) are paid.
+- `allowHosts: []` means any public https host may be fetched for x402; once
+  non-empty (e.g. `["api.example.com"]`), only those hosts are ever
+  contacted, redirects included. Recommended for live use.
 - `approvalAbove: null` disables human approval (not recommended).
 - The example uses Base Sepolia USDC (testnet). For Base mainnet USDC use
   `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`, chainId `8453`, network
@@ -444,8 +452,11 @@ env file, someone with write access to the ledger or stored responses
 backups or anchor the latest hash), the admin token being stolen (it can
 freeze/unfreeze and approve), a compromised guard host, or a hacked/upgraded
 token contract. The x402 URL is fetched by the guard: use `allowHosts` to
-limit where an agent can send it (localhost is always allowed for local
-tests; private network addresses are not blocked otherwise). An x402
+limit where an agent can send it. In live mode private and local network
+addresses are refused (set `FUSE_X402_ALLOW_PRIVATE=1` only to test against
+a local x402 server); in simulation mode they are allowed for local tests.
+A signed x402 payment is only sent to the server that asked for it: a
+redirect to another site after signing is not followed. An x402
 authorization is a bearer cheque for the exact amount, payTo and time window
 signed; if the network fails after it was sent, the payment may still settle
 (recorded as failed and counted against the daily cap).

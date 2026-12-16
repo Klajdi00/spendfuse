@@ -62,6 +62,7 @@ async function start(mockOver: Partial<MockConfig> = {}): Promise<Running> {
     live: false,
     devTokens: false,
     vaultAddress: null,
+    allowPrivateNetwork: true,
   };
   const { server } = createGuardServer(config);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

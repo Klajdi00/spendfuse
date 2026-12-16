@@ -62,6 +62,7 @@ async function setup(
     policy: policy(policyOver),
     payer: new SimulationPayer(),
     now: () => clock,
+    allowPrivateNetwork: true,
   });
   return {
     engine,
@@ -379,14 +380,14 @@ describe("x402: policy, failures and limits", () => {
     expect((await engine.decide(pending.payment!.id, "approve")).status).toBe("settled");
   });
 
-  it("honours allowHosts: other hosts are denied and recorded; listed hosts pass", async () => {
+  it("honours allowHosts: other hosts are never contacted; listed hosts pass", async () => {
     const { engine, mock } = await setup({}, { allowHosts: ["api.example.com"] });
-    const denied = await fetchUrl(engine, mock.url);
-    expect(denied.payment).toMatchObject({
-      status: "denied",
-      denyReason: "host_not_allowed",
+    await expect(fetchUrl(engine, mock.url)).rejects.toMatchObject({
+      code: "host_not_allowed",
+      status: 403,
+      message: expect.stringContaining("127.0.0.1"),
     });
-    expect(denied.payment?.denyMessage).toContain("127.0.0.1");
+    expect(mock.probes).toBe(0);
     expect(mock.paidAttempts).toHaveLength(0);
 
     const { engine: allowedEngine, mock: allowedMock } = await setup(

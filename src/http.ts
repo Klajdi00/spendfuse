@@ -110,6 +110,7 @@ export function createGuardServer(config: Config): GuardServer {
     ledgerFile: config.ledgerFile,
     policy: config.policy,
     payer: config.payer,
+    allowPrivateNetwork: config.allowPrivateNetwork,
   });
   const consolePath = new URL("./web/console.html", import.meta.url);
 

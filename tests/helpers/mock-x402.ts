@@ -22,7 +22,13 @@ export interface MockConfig {
   paidMode?: PaidMode;
   /** Extra fields merged into the challenge's accepts[0] (e.g. permit2). */
   extraOverride?: Record<string, unknown>;
+  /** Wait this long before answering an unpaid request (the 402 probe). */
+  probeDelayMs?: number;
+  /** Wait this long before answering a request that carries a payment. */
+  paidDelayMs?: number;
 }
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface PaidAttempt {
   header: string;
@@ -98,6 +104,9 @@ export async function startMockX402(initial: MockConfig): Promise<MockX402> {
     const c = state.config;
     const body = await readBody(req);
     const method = req.method ?? "GET";
+    const signed = typeof req.headers["payment-signature"] === "string";
+    const delay = signed ? c.paidDelayMs : c.probeDelayMs;
+    if (delay) await sleep(delay);
 
     if (c.free) {
       res.writeHead(200, { "Content-Type": "application/json" });
