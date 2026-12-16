@@ -1,7 +1,8 @@
 // The guard engine: a small queue around the ledger, the policy and the
-// payer. Every operation takes the lock, replays the ledger, expires stale
-// approval requests, applies the policy, writes the outcome and only then
-// moves money. One process, one ledger file, no hidden state.
+// payer. Every payment and approval takes the lock, replays the ledger,
+// expires stale approval requests, applies the policy, writes the outcome
+// and only then moves money. The kill switch and read-only views skip the
+// queue. One process, one ledger file, no hidden state.
 //
 // Two rails use the same policy, approvals, caps, kill switch and ledger:
 // - transfer: a direct ERC-20 transfer to a wallet address;
@@ -30,6 +31,7 @@ import {
 import {
   dayOf,
   expiredPending,
+  markExpired,
   pendingOn,
   type ReplayState,
   type RequestRecord,
@@ -51,6 +53,7 @@ import {
   type X402Target,
 } from "./x402.ts";
 import { SPEND_VAULT_ABI } from "./vault.ts";
+import { BlockedAddressError, sendOnce } from "./net-guard.ts";
 import {
   type HttpResult,
   readX402Response,
@@ -141,6 +144,12 @@ export interface EngineOptions {
   now?: () => Date;
   /** Where x402 results are kept. Default: a folder beside the ledger. */
   x402Dir?: string;
+  /**
+   * When true, the x402 rail may fetch private and local network addresses
+   * (and plain http:// on localhost). Default false: only the public
+   * internet. Simulation mode and local tests turn it on.
+   */
+  allowPrivateNetwork?: boolean;
 }
 
 export interface PaymentInput {
@@ -172,7 +181,21 @@ const REQUEST_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_RESOURCE_BODY_CHARS = 200_000;
 const MAX_REQUEST_BODY_CHARS = 64_000;
 const RESOURCE_TIMEOUT_MS = 20_000;
+const MAX_REDIRECTS = 5;
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+const KILL_SWITCH_STOP =
+  "Stopped by the kill switch before any money moved. Nothing was paid.";
+
+/** True for a URL the x402 rail may fetch at all (scheme, no credentials). */
+function urlShapeOk(url: URL, allowPrivateNetwork: boolean): boolean {
+  if (url.username || url.password) return false;
+  if (url.protocol === "https:") return true;
+  return (
+    allowPrivateNetwork &&
+    url.protocol === "http:" &&
+    LOCAL_HOSTS.has(url.hostname.toLowerCase())
+  );
+}
 
 function hostOf(url: string): string {
   try {
@@ -182,7 +205,7 @@ function hostOf(url: string): string {
   }
 }
 
-function parseX402Target(input: X402FetchInput): X402Target {
+function parseX402Target(input: X402FetchInput, allowPrivateNetwork: boolean): X402Target {
   if (typeof input.url !== "string") {
     throw new GuardError("invalid_request", "url must be a string.");
   }
@@ -202,9 +225,13 @@ function parseX402Target(input: X402FetchInput): X402Target {
   if (parsed.username || parsed.password) {
     throw new GuardError("invalid_request", "url must not carry a user name or password.");
   }
-  const local = parsed.protocol === "http:" && LOCAL_HOSTS.has(parsed.hostname.toLowerCase());
-  if (parsed.protocol !== "https:" && !local) {
-    throw new GuardError("invalid_request", "url must use https:// (http:// is allowed only for localhost).");
+  if (!urlShapeOk(parsed, allowPrivateNetwork)) {
+    throw new GuardError(
+      "invalid_request",
+      allowPrivateNetwork
+        ? "url must use https:// (http:// is allowed only for localhost)."
+        : "url must use https://.",
+    );
   }
   const methodRaw =
     input.method === undefined || input.method === null || input.method === ""
@@ -232,14 +259,29 @@ function parseX402Target(input: X402FetchInput): X402Target {
 
 interface FetchedResponse {
   status: number;
+  /** Where the answer finally came from, after redirects, and how it was asked. */
   url: string;
+  method: "GET" | "POST";
+  body?: string;
   headers: Headers;
   text: string;
   contentType: string | null;
   truncated: boolean;
 }
 
-type FetchOutcome = { ok: true; response: FetchedResponse } | { ok: false; message: string };
+type FetchOutcome =
+  | { ok: true; response: FetchedResponse }
+  /** blocked: the guard refused to connect (policy or private network); nothing was sent there. */
+  | { ok: false; message: string; blocked?: boolean };
+
+/** The request that reached the resource, to send again with a payment. */
+function finalTarget(response: FetchedResponse): X402Target {
+  return {
+    url: response.url,
+    method: response.method,
+    ...(response.method === "POST" && response.body !== undefined ? { body: response.body } : {}),
+  };
+}
 
 function toHttpResult(response: FetchedResponse): HttpResult {
   return {
@@ -266,6 +308,7 @@ export class GuardEngine {
   private readonly payer: Payer;
   private readonly now: () => Date;
   private readonly x402Dir: string;
+  private readonly allowPrivateNetwork: boolean;
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(options: EngineOptions) {
@@ -274,9 +317,23 @@ export class GuardEngine {
     this.payer = options.payer;
     this.now = options.now ?? (() => new Date());
     this.x402Dir = options.x402Dir ?? join(dirname(options.ledgerFile), "x402-responses");
+    this.allowPrivateNetwork = options.allowPrivateNetwork ?? false;
   }
 
-  /** One operation at a time, so two requests can never both pass a cap. */
+  /**
+   * Is the kill switch on right now? Read straight from the ledger, so a
+   * payment that waited on the network sees a switch flipped meanwhile.
+   */
+  private frozenNow(): boolean {
+    return replay(readLedger(this.ledgerFile)).frozen;
+  }
+
+  /**
+   * One operation at a time, so two requests can never both pass a cap.
+   * Only payments and approvals queue here: the kill switch and the read-only
+   * views never wait behind a payment that is waiting on the network. Every
+   * ledger write is synchronous, so they cannot interleave inside a write.
+   */
   private lock<T>(work: () => Promise<T> | T): Promise<T> {
     const run = this.queue.then(work, work);
     this.queue = run.then(
@@ -300,6 +357,20 @@ export class GuardEngine {
         })),
       );
       state = replay(readLedger(this.ledgerFile));
+    }
+    return state;
+  }
+
+  /**
+   * The state for the views that skip the queue (status, one request, the
+   * kill switch's answer): a pure read. Closed approval windows are shown as
+   * expired but not written; only queued operations write them, so a view
+   * can never expire a request whose approved payment is in flight.
+   */
+  private peek(nowIso: string): ReplayState {
+    const state = replay(readLedger(this.ledgerFile));
+    for (const r of expiredPending(state, nowIso)) {
+      if (r.approvedAt === null) markExpired(r, nowIso);
     }
     return state;
   }
@@ -359,6 +430,7 @@ export class GuardEngine {
     approved: boolean,
   ): Promise<void> {
     try {
+      if (this.frozenNow()) throw new Error(KILL_SWITCH_STOP);
       const instruction = { requestId: id, to, amount, memo };
       const result =
         approved && this.payer.payApproved
@@ -501,44 +573,96 @@ export class GuardEngine {
     return this.policy.allowHosts.includes(hostOf(url));
   }
 
+  /**
+   * Fetches the agent's URL. Redirects are followed one hop at a time and
+   * every hop is checked again: https only, the policy's allowHosts, and
+   * (unless allowed) no private or local network address. A request that
+   * carries a payment signature never follows a redirect to another origin,
+   * so the signature only goes to the server that asked for it.
+   */
   private async fetchTarget(
     target: X402Target,
     paymentHeader: string | null,
   ): Promise<FetchOutcome> {
-    const headers: Record<string, string> = {
+    const baseHeaders: Record<string, string> = {
       Accept: "application/json, text/plain;q=0.9, */*;q=0.8",
+      "Accept-Encoding": "identity",
       "User-Agent": "SpendFuse/0.1 (x402 guard)",
     };
-    if (target.method === "POST") headers["Content-Type"] = "application/json";
-    if (paymentHeader) headers["PAYMENT-SIGNATURE"] = paymentHeader;
+    if (paymentHeader) baseHeaders["PAYMENT-SIGNATURE"] = paymentHeader;
+    const signal = AbortSignal.timeout(RESOURCE_TIMEOUT_MS);
+    const origin = new URL(target.url).origin;
+    let url = new URL(target.url);
+    let method = target.method;
+    let body = target.method === "POST" ? (target.body ?? "") : undefined;
     try {
-      const res = await fetch(target.url, {
-        method: target.method,
-        headers,
-        body: target.method === "POST" ? (target.body ?? "") : undefined,
-        redirect: "follow",
-        cache: "no-store",
-        signal: AbortSignal.timeout(RESOURCE_TIMEOUT_MS),
-      });
-      let raw: string;
-      try {
-        raw = await res.text();
-      } catch {
-        return { ok: false, message: "The resource's answer could not be read." };
+      for (let hop = 0; ; hop++) {
+        if (!urlShapeOk(url, this.allowPrivateNetwork)) {
+          return {
+            ok: false,
+            blocked: true,
+            message: `The resource redirected to ${url.protocol}//${url.host}, which the guard does not fetch (https only).`,
+          };
+        }
+        if (!this.hostAllowed(url.toString())) {
+          return {
+            ok: false,
+            blocked: true,
+            message: `The resource redirected to ${url.hostname}, which is not in the policy's allowHosts.`,
+          };
+        }
+        const headers = { ...baseHeaders };
+        if (method === "POST") headers["Content-Type"] = "application/json";
+        const res = await sendOnce(url, {
+          method,
+          headers,
+          body: method === "POST" ? body : undefined,
+          signal,
+          maxChars: MAX_RESOURCE_BODY_CHARS,
+          allowPrivateNetwork: this.allowPrivateNetwork,
+        });
+        const redirect = [301, 302, 303, 307, 308].includes(res.status) && res.location;
+        if (!redirect) {
+          return {
+            ok: true,
+            response: {
+              status: res.status,
+              url: url.toString(),
+              method,
+              ...(method === "POST" && body !== undefined ? { body } : {}),
+              headers: res.headers,
+              text: res.text,
+              contentType: res.headers.get("content-type"),
+              truncated: res.truncated,
+            },
+          };
+        }
+        if (hop >= MAX_REDIRECTS) {
+          return { ok: false, message: "The resource redirected too many times." };
+        }
+        let next: URL;
+        try {
+          next = new URL(res.location as string, url);
+        } catch {
+          return { ok: false, message: "The resource redirected to an invalid address." };
+        }
+        if (paymentHeader && next.origin !== origin) {
+          return {
+            ok: false,
+            message: `After the payment was signed, the resource redirected to another site (${next.host}); the guard did not follow it.`,
+          };
+        }
+        // Like browsers: 303 always, and 301/302 after a POST, continue as a GET.
+        if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
+          method = "GET";
+          body = undefined;
+        }
+        url = next;
       }
-      const truncated = raw.length > MAX_RESOURCE_BODY_CHARS;
-      return {
-        ok: true,
-        response: {
-          status: res.status,
-          url: res.url || target.url,
-          headers: res.headers,
-          text: truncated ? raw.slice(0, MAX_RESOURCE_BODY_CHARS) : raw,
-          contentType: res.headers.get("content-type"),
-          truncated,
-        },
-      };
     } catch (error) {
+      if (error instanceof BlockedAddressError) {
+        return { ok: false, blocked: true, message: error.message };
+      }
       const timeout =
         error instanceof Error &&
         (error.name === "TimeoutError" || error.name === "AbortError");
@@ -566,6 +690,7 @@ export class GuardEngine {
     amount: bigint,
   ): Promise<HttpResult | null> {
     try {
+      if (this.frozenNow()) throw new X402PaymentError(KILL_SWITCH_STOP, false);
       const nowSec = Math.floor(this.now().getTime() / 1000);
       const maxTimeout =
         typeof requirement.maxTimeoutSeconds === "number"
@@ -581,6 +706,8 @@ export class GuardEngine {
         validBefore: nowSec + maxTimeout,
       });
       const header = encodeBase64Json(buildPaymentPayload(challenge, requirement, signed));
+      // Last look at the kill switch: past this line the signature leaves the guard.
+      if (this.frozenNow()) throw new X402PaymentError(KILL_SWITCH_STOP, false);
       const paid = await this.fetchTarget(target, header);
       if (!paid.ok) {
         throw new X402PaymentError(
@@ -677,7 +804,7 @@ export class GuardEngine {
    * the resource's answer. A free resource is returned untouched.
    */
   async requestX402(input: X402FetchInput): Promise<X402FetchResult> {
-    const target = parseX402Target(input);
+    const target = parseX402Target(input, this.allowPrivateNetwork);
     const { chainId, address: assetAddress, symbol } = this.policy.asset;
     const reasonInput =
       typeof input.reason === "string" ? input.reason.trim().slice(0, 280) : "";
@@ -702,9 +829,21 @@ export class GuardEngine {
       if (existing) return this.replayX402(existing, { agent, target });
     }
 
-    // 1. Ask the resource once, without paying.
+    // 1. Ask the resource once, without paying. Hosts outside allowHosts are
+    //    never contacted at all, free or paid.
+    if (!this.hostAllowed(target.url)) {
+      throw new GuardError(
+        "host_not_allowed",
+        `${hostOf(target.url)} is not in the policy's allowHosts. The guard did not contact it.`,
+        403,
+      );
+    }
     const probe = await this.fetchTarget(target, null);
-    if (!probe.ok) throw new GuardError("resource_unreachable", probe.message, 502);
+    if (!probe.ok) {
+      throw probe.blocked
+        ? new GuardError("host_not_allowed", probe.message, 403)
+        : new GuardError("resource_unreachable", probe.message, 502);
+    }
     const first = probe.response;
     if (first.status !== 402) {
       return { payment: null, http: toHttpResult(first) };
@@ -751,19 +890,13 @@ export class GuardEngine {
       const existing = state.requests.get(id);
       if (existing) return this.replayX402(existing, { agent, target });
 
+      // allowHosts was already enforced on every hop before the guard got here.
       const day = dayOf(at);
-      const hostOk = this.hostAllowed(target.url) && (!first.url || this.hostAllowed(first.url));
-      const decision: Decision = hostOk
-        ? evaluatePayment(this.policy, payTo, amount, {
-            frozen: state.frozen,
-            spentToday: spentOn(state, day),
-            pendingToday: pendingOn(state, day),
-          })
-        : {
-            outcome: "deny",
-            reason: "host_not_allowed",
-            message: `Payments to ${hostOf(first.url || target.url)} are not allowed by the policy's allowHosts.`,
-          };
+      const decision: Decision = evaluatePayment(this.policy, payTo, amount, {
+        frozen: state.frozen,
+        spentToday: spentOn(state, day),
+        pendingToday: pendingOn(state, day),
+      });
       const meta: X402RequestMeta = {
         url: target.url,
         method: target.method,
@@ -805,7 +938,9 @@ export class GuardEngine {
       }
 
       appendEvents(this.ledgerFile, [requested]);
-      const http = await this.payX402(id, target, challenge, requirement, domain, amount);
+      // Pay the URL that actually asked for payment, the way it was asked (after any redirects).
+      const payTarget = finalTarget(first);
+      const http = await this.payX402(id, payTarget, challenge, requirement, domain, amount);
       const view = this.viewOf(this.load(this.now().toISOString()), id);
       return { payment: view, http: view.status === "settled" ? http : null };
     });
@@ -847,7 +982,9 @@ export class GuardEngine {
       const probe = await this.fetchTarget(target, null);
       if (!probe.ok) {
         throw new X402PaymentError(
-          "The resource could not be reached to complete the approved payment. Nothing was paid.",
+          probe.blocked
+            ? `${probe.message} Nothing was paid.`
+            : "The resource could not be reached to complete the approved payment. Nothing was paid.",
           false,
         );
       }
@@ -891,7 +1028,14 @@ export class GuardEngine {
           false,
         );
       }
-      await this.payX402(id, target, challenge, requirement, domain, fresh);
+      await this.payX402(
+        id,
+        finalTarget(res),
+        challenge,
+        requirement,
+        domain,
+        fresh,
+      );
     } catch (error) {
       const failure =
         error instanceof X402PaymentError
@@ -1028,22 +1172,27 @@ export class GuardEngine {
   }
 
   /** The kill switch: frozen means no payment is signed until turned off. */
+  /**
+   * The kill switch. It does not queue behind payments: it is written at
+   * once, and every payment checks it again right before money moves. A
+   * payment whose signature or transaction already left the guard cannot be
+   * called back.
+   */
   async setFreeze(on: boolean, by = "admin"): Promise<StatusView> {
-    return this.lock(() => {
-      appendEvents(this.ledgerFile, [
-        { type: "kill_switch", at: this.now().toISOString(), on, by },
-      ]);
-      return this.statusLocked();
-    });
+    appendEvents(this.ledgerFile, [
+      { type: "kill_switch", at: this.now().toISOString(), on, by },
+    ]);
+    return this.statusView();
   }
 
+  /** Read-only views do not queue either: the console stays live during a slow payment. */
   async status(): Promise<StatusView> {
-    return this.lock(() => this.statusLocked());
+    return this.statusView();
   }
 
-  private statusLocked(): StatusView {
+  private statusView(): StatusView {
     const at = this.now().toISOString();
-    const state = this.load(at);
+    const state = this.peek(at);
     const day = dayOf(at);
     const entries = readLedger(this.ledgerFile);
     const verify = verifyLedger(entries);
@@ -1112,11 +1261,9 @@ export class GuardEngine {
   }
 
   async getRequest(id: string): Promise<RequestView | null> {
-    return this.lock(() => {
-      const state = this.load(this.now().toISOString());
-      const record = state.requests.get(id);
-      return record ? this.view(record) : null;
-    });
+    const state = this.peek(this.now().toISOString());
+    const record = state.requests.get(id);
+    return record ? this.view(record) : null;
   }
 
   async verify(): Promise<VerifyResult> {
