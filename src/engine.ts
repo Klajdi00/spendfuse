@@ -31,6 +31,7 @@ import {
 import {
   dayOf,
   expiredPending,
+  markExpired,
   pendingOn,
   type ReplayState,
   type RequestRecord,
@@ -258,7 +259,10 @@ function parseX402Target(input: X402FetchInput, allowPrivateNetwork: boolean): X
 
 interface FetchedResponse {
   status: number;
+  /** Where the answer finally came from, after redirects, and how it was asked. */
   url: string;
+  method: "GET" | "POST";
+  body?: string;
   headers: Headers;
   text: string;
   contentType: string | null;
@@ -269,6 +273,15 @@ type FetchOutcome =
   | { ok: true; response: FetchedResponse }
   /** blocked: the guard refused to connect (policy or private network); nothing was sent there. */
   | { ok: false; message: string; blocked?: boolean };
+
+/** The request that reached the resource, to send again with a payment. */
+function finalTarget(response: FetchedResponse): X402Target {
+  return {
+    url: response.url,
+    method: response.method,
+    ...(response.method === "POST" && response.body !== undefined ? { body: response.body } : {}),
+  };
+}
 
 function toHttpResult(response: FetchedResponse): HttpResult {
   return {
@@ -344,6 +357,20 @@ export class GuardEngine {
         })),
       );
       state = replay(readLedger(this.ledgerFile));
+    }
+    return state;
+  }
+
+  /**
+   * The state for the views that skip the queue (status, one request, the
+   * kill switch's answer): a pure read. Closed approval windows are shown as
+   * expired but not written; only queued operations write them, so a view
+   * can never expire a request whose approved payment is in flight.
+   */
+  private peek(nowIso: string): ReplayState {
+    const state = replay(readLedger(this.ledgerFile));
+    for (const r of expiredPending(state, nowIso)) {
+      if (r.approvedAt === null) markExpired(r, nowIso);
     }
     return state;
   }
@@ -559,6 +586,7 @@ export class GuardEngine {
   ): Promise<FetchOutcome> {
     const baseHeaders: Record<string, string> = {
       Accept: "application/json, text/plain;q=0.9, */*;q=0.8",
+      "Accept-Encoding": "identity",
       "User-Agent": "SpendFuse/0.1 (x402 guard)",
     };
     if (paymentHeader) baseHeaders["PAYMENT-SIGNATURE"] = paymentHeader;
@@ -600,6 +628,8 @@ export class GuardEngine {
             response: {
               status: res.status,
               url: url.toString(),
+              method,
+              ...(method === "POST" && body !== undefined ? { body } : {}),
               headers: res.headers,
               text: res.text,
               contentType: res.headers.get("content-type"),
@@ -860,19 +890,13 @@ export class GuardEngine {
       const existing = state.requests.get(id);
       if (existing) return this.replayX402(existing, { agent, target });
 
+      // allowHosts was already enforced on every hop before the guard got here.
       const day = dayOf(at);
-      const hostOk = this.hostAllowed(target.url) && (!first.url || this.hostAllowed(first.url));
-      const decision: Decision = hostOk
-        ? evaluatePayment(this.policy, payTo, amount, {
-            frozen: state.frozen,
-            spentToday: spentOn(state, day),
-            pendingToday: pendingOn(state, day),
-          })
-        : {
-            outcome: "deny",
-            reason: "host_not_allowed",
-            message: `Payments to ${hostOf(first.url || target.url)} are not allowed by the policy's allowHosts.`,
-          };
+      const decision: Decision = evaluatePayment(this.policy, payTo, amount, {
+        frozen: state.frozen,
+        spentToday: spentOn(state, day),
+        pendingToday: pendingOn(state, day),
+      });
       const meta: X402RequestMeta = {
         url: target.url,
         method: target.method,
@@ -914,8 +938,8 @@ export class GuardEngine {
       }
 
       appendEvents(this.ledgerFile, [requested]);
-      // Pay the URL that actually asked for payment (after any redirects).
-      const payTarget: X402Target = { ...target, url: first.url || target.url };
+      // Pay the URL that actually asked for payment, the way it was asked (after any redirects).
+      const payTarget = finalTarget(first);
       const http = await this.payX402(id, payTarget, challenge, requirement, domain, amount);
       const view = this.viewOf(this.load(this.now().toISOString()), id);
       return { payment: view, http: view.status === "settled" ? http : null };
@@ -1006,7 +1030,7 @@ export class GuardEngine {
       }
       await this.payX402(
         id,
-        { ...target, url: res.url || target.url },
+        finalTarget(res),
         challenge,
         requirement,
         domain,
@@ -1158,17 +1182,17 @@ export class GuardEngine {
     appendEvents(this.ledgerFile, [
       { type: "kill_switch", at: this.now().toISOString(), on, by },
     ]);
-    return this.statusLocked();
+    return this.statusView();
   }
 
   /** Read-only views do not queue either: the console stays live during a slow payment. */
   async status(): Promise<StatusView> {
-    return this.statusLocked();
+    return this.statusView();
   }
 
-  private statusLocked(): StatusView {
+  private statusView(): StatusView {
     const at = this.now().toISOString();
-    const state = this.load(at);
+    const state = this.peek(at);
     const day = dayOf(at);
     const entries = readLedger(this.ledgerFile);
     const verify = verifyLedger(entries);
@@ -1237,7 +1261,7 @@ export class GuardEngine {
   }
 
   async getRequest(id: string): Promise<RequestView | null> {
-    const state = this.load(this.now().toISOString());
+    const state = this.peek(this.now().toISOString());
     const record = state.requests.get(id);
     return record ? this.view(record) : null;
   }

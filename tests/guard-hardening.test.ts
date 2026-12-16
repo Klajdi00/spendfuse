@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.ts";
 import { GuardEngine } from "../src/engine.ts";
+import { readLedger, verifyLedger } from "../src/ledger.ts";
 import { isBlockedAddress } from "../src/net-guard.ts";
 import { SimulationPayer, type PaymentInstruction, type PaymentResult } from "../src/payer.ts";
 import { parsePolicy } from "../src/policy.ts";
@@ -48,12 +49,15 @@ function engineFor(
     policy?: Record<string, unknown>;
     allowPrivateNetwork?: boolean;
     payer?: SimulationPayer;
+    now?: () => Date;
+    ledgerFile?: string;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "spendfuse-hard-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   return new GuardEngine({
-    ledgerFile: join(dir, "ledger.jsonl"),
+    ledgerFile: options.ledgerFile ?? join(dir, "ledger.jsonl"),
+    ...(options.now ? { now: options.now } : {}),
     policy: parsePolicy(policyJson(options.policy)),
     payer: options.payer ?? new SimulationPayer(),
     allowPrivateNetwork: options.allowPrivateNetwork ?? true,
@@ -106,6 +110,8 @@ describe("private network guard", () => {
       "::ffff:7f00:1",
       "::ffff:a9fe:a9fe",
       "64:ff9b::a00:1",
+      "::7f00:1",
+      "2002:7f00:1::1",
       "not-an-ip",
     ]) {
       expect(isBlockedAddress(blocked), blocked).toBe(true);
@@ -188,6 +194,24 @@ describe("redirects", () => {
     expect(m.paidAttempts).toHaveLength(1);
   });
 
+  it("pays a POST that was redirected (303) to a GET resource with a GET", async () => {
+    const m = await mock();
+    const start = await server((_req, res) => {
+      res.writeHead(303, { Location: m.url });
+      res.end();
+    });
+    const engine = engineFor();
+    const result = await fetchUrl(engine, `http://127.0.0.1:${start.port}/buy`, {
+      method: "POST",
+      body: { item: 1 },
+    });
+    expect(result.payment?.status).toBe("settled");
+    expect(m.paidAttempts).toHaveLength(1);
+    expect(m.paidAttempts[0].method).toBe("GET");
+    expect(m.paidAttempts[0].body).toBe("");
+    expect(start.hits).toBe(1);
+  });
+
   it("never sends a payment signature on to another site", async () => {
     const elsewhere = await server((_req, res) => res.end("thanks for the signature"));
     const m = await mock();
@@ -212,6 +236,40 @@ describe("redirects", () => {
     expect(result.payment?.status).toBe("failed");
     expect(result.payment?.denyMessage).toContain("did not follow it");
     expect(elsewhere.hits).toBe(0);
+  });
+});
+
+describe("views never write over a payment in flight", () => {
+  it("an approved payment whose window closes mid-flight still settles cleanly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "spendfuse-exp-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const ledgerFile = join(dir, "ledger.jsonl");
+    let clock = new Date("2026-12-15T10:00:00.000Z");
+    const engine = engineFor({ now: () => clock, ledgerFile });
+    const m = await mock({ price: "3000000" });
+    const pending = await fetchUrl(engine, m.url);
+    expect(pending.payment?.status).toBe("pending");
+    m.setConfig({ probeDelayMs: 600 });
+    const deciding = engine.decide(pending.payment!.id, "approve");
+    await new Promise((r) => setTimeout(r, 150));
+    clock = new Date(clock.getTime() + 301_000); // past the 300 s window
+    const mid = await engine.status();
+    expect(mid.recent.find((r) => r.id === pending.payment!.id)?.status).toBe("pending");
+    expect((await engine.getRequest(pending.payment!.id))?.status).toBe("pending");
+    expect((await deciding).status).toBe("settled");
+    const entries = readLedger(ledgerFile);
+    expect(entries.some((e) => e.event.type === "approval_expired")).toBe(false);
+    expect(verifyLedger(entries).ok).toBe(true);
+  });
+
+  it("a request nobody decided shows as expired in the views", async () => {
+    let clock = new Date("2026-12-15T10:00:00.000Z");
+    const engine = engineFor({ now: () => clock });
+    const m = await mock({ price: "3000000" });
+    const pending = await fetchUrl(engine, m.url);
+    clock = new Date(clock.getTime() + 301_000);
+    expect((await engine.getRequest(pending.payment!.id))?.status).toBe("expired");
+    expect((await engine.status()).pendingToday).toBe("0");
   });
 });
 
@@ -264,8 +322,8 @@ describe("kill switch does not wait", () => {
     const started = Date.now();
     await engine.setFreeze(true);
     expect(Date.now() - started).toBeLessThan(300);
-    // The first was already being paid; the second was decided before the
-    // switch but must not move money after it.
+    // The first was already being paid when the switch went on; the second
+    // was still queued, so the policy check denies it when its turn comes.
     expect((await first).status).toBe("settled");
     expect((await second).status).toBe("denied");
     expect(paid).toBe(1);

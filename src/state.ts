@@ -116,12 +116,7 @@ export function replay(entries: LedgerEntry[]): ReplayState {
       }
       case "approval_expired": {
         const r = state.requests.get(event.id);
-        if (r && r.status === "pending") {
-          r.status = "expired";
-          r.denyReason = "approval_expired";
-          r.denyMessage = "The approval window expired before a person decided.";
-          r.decidedAt = event.at;
-        }
+        if (r && r.status === "pending") markExpired(r, event.at);
         break;
       }
       case "payment_settled": {
@@ -151,6 +146,14 @@ export function replay(entries: LedgerEntry[]): ReplayState {
     }
   }
   return state;
+}
+
+/** A pending request whose approval window closed. */
+export function markExpired(r: RequestRecord, at: string): void {
+  r.status = "expired";
+  r.denyReason = "approval_expired";
+  r.denyMessage = "The approval window expired before a person decided.";
+  r.decidedAt = at;
 }
 
 /** The UTC day of a timestamp ("2026-12-15T…" → "2026-12-15"). */

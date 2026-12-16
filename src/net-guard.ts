@@ -35,8 +35,8 @@ for (const [net, prefix] of [
   BLOCKED.addSubnet(net, prefix, "ipv4");
 }
 for (const [net, prefix] of [
-  ["::", 128], // unspecified
-  ["::1", 128], // loopback
+  ["::", 96], // unspecified, loopback, old IPv4-compatible (::7f00:1)
+  ["2002::", 16], // 6to4 (embeds an IPv4 address)
   ["64:ff9b::", 96], // NAT64 (can reach IPv4 private space)
   ["64:ff9b:1::", 48], // local-use NAT64
   ["100::", 64], // discard

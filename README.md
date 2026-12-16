@@ -333,15 +333,19 @@ order:
 1. **Kill switch on** → denied (`kill_switch`).
 2. **Recipient on the deny list** → denied (`recipient_denied`).
 3. **Allowlist non-empty and recipient not on it** → denied (`recipient_not_allowed`).
-4. **(x402) host not in `allowHosts`** (when the list is non-empty) → denied (`host_not_allowed`).
-5. **Amount > `perTransactionMax`** → denied (`over_per_transaction_cap`).
-6. **Settled today + waiting today + amount > `dailyMax`** → denied (`over_daily_cap`).
+4. **Amount > `perTransactionMax`** → denied (`over_per_transaction_cap`).
+5. **Settled today + waiting today + amount > `dailyMax`** → denied (`over_daily_cap`).
    Pending approvals reserve their share of the day until approved, denied or expired.
-7. **Amount > `approvalAbove`** → waits for a person (`pending`).
-8. Otherwise → paid (`settled`).
+6. **Amount > `approvalAbove`** → waits for a person (`pending`).
+7. Otherwise → paid (`settled`).
 
-Hard caps (1–6) are never overridable. A human approval only resolves
-step 7. "Today" is the UTC day of the request.
+Hard caps (1–5) are never overridable. A human approval only resolves
+step 6. "Today" is the UTC day of the request.
+
+For x402, a host outside a non-empty `allowHosts`, or on a private network
+in live mode, never reaches these steps: it is refused before any contact
+(`403 host_not_allowed`). No payment was quoted, so nothing is written to
+the ledger.
 
 ## Policy (`policy.json`)
 
