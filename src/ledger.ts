@@ -26,6 +26,14 @@ export type LedgerEvent =
       reason: string;
       /** Present for an x402 (HTTP 402) payment: the resource that was asked for. */
       x402?: X402RequestMeta;
+      /**
+       * x402 only: the host that sent the payment request, after any
+       * redirects. Vendor limits and reports use it. Older entries lack it:
+       * the host of x402.url is used instead.
+       */
+      payHost?: string;
+      /** A task or project tag the agent gave. Agent-claimed: not verified. */
+      task?: string;
     }
   | {
       type: "payment_denied";
@@ -34,7 +42,14 @@ export type LedgerEvent =
       reason: DenyReason;
       message: string;
     }
-  | { type: "payment_pending"; id: string; at: string; expiresAt: string }
+  | {
+      type: "payment_pending";
+      id: string;
+      at: string;
+      expiresAt: string;
+      /** Why a person must decide (absent in older ledgers: above the approval line). */
+      why?: "above_approval_threshold" | "new_recipient";
+    }
   | {
       type: "payment_settled";
       id: string;
@@ -57,8 +72,11 @@ export type LedgerEvent =
        */
       counted?: boolean;
     }
-  | { type: "approval_approved"; id: string; at: string; txHash?: string }
-  | { type: "approval_denied"; id: string; at: string }
+  /** The final approval; `by` names the person (absent in older ledgers). */
+  | { type: "approval_approved"; id: string; at: string; txHash?: string; by?: string }
+  | { type: "approval_denied"; id: string; at: string; by?: string }
+  /** A first approval when two different people must approve. */
+  | { type: "approval_vote"; id: string; at: string; by: string }
   | { type: "approval_expired"; id: string; at: string }
   | { type: "kill_switch"; at: string; on: boolean; by: string };
 

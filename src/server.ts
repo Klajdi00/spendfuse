@@ -38,8 +38,16 @@ server.listen(config.port, config.host, () => {
       "  Set FUSE_ADMIN_TOKEN and FUSE_AGENT_TOKEN to replace them. Data is kept in ./data.",
     );
   } else {
-    console.log("  tokens:   from FUSE_ADMIN_TOKEN and FUSE_AGENT_TOKEN");
+    const named = (list: Array<{ name: string }> | undefined) =>
+      list && list.length ? list.map((t) => t.name).join(", ") : "";
+    console.log(
+      `  agents:   ${[config.agentToken ? "agent" : "", named(config.agents)].filter(Boolean).join(", ")}`,
+    );
+    console.log(
+      `  people:   ${[config.adminToken ? "admin" : "", named(config.admins)].filter(Boolean).join(", ")}`,
+    );
   }
+  if (config.notifier) console.log("  notify:   webhook configured (FUSE_NOTIFY_URL)");
 });
 
 function stop() {

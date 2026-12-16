@@ -24,14 +24,18 @@ import { formatAmount, parseAmount } from "./money.ts";
 import type { Payer } from "./payer.ts";
 import {
   type Decision,
+  type EvalContext,
   evaluatePayment,
   isAddress,
   type Policy,
 } from "./policy.ts";
 import {
+  committedOn,
+  committedSince,
   dayOf,
   expiredPending,
   markExpired,
+  neverPaid,
   pendingOn,
   type ReplayState,
   type RequestRecord,
@@ -54,6 +58,7 @@ import {
 } from "./x402.ts";
 import { SPEND_VAULT_ABI } from "./vault.ts";
 import { BlockedAddressError, sendOnce } from "./net-guard.ts";
+import type { Notice } from "./notify.ts";
 import {
   type HttpResult,
   readX402Response,
@@ -98,6 +103,16 @@ export interface RequestView {
   simulated: boolean;
   denyReason: string | null;
   denyMessage: string | null;
+  /** Agent-claimed task or project tag. */
+  task: string | null;
+  /** How many people must approve: 1, or 2 above policy.twoApproversAbove. */
+  approvalsNeeded: number;
+  /** First approvals so far (two-person approval). */
+  approvals: Array<{ by: string; at: string }>;
+  /** Who gave the final approval or denial, when known. */
+  decidedBy: string | null;
+  /** Why it waits (or waited) for a person. */
+  pendingWhy: "above_approval_threshold" | "new_recipient" | null;
 }
 
 export interface StatusView {
@@ -132,6 +147,21 @@ export interface StatusView {
   vaultAddress: string | null;
   /** Vault mode: true when the guard itself holds an owner key (demo convenience). */
   vaultOwnerKey: boolean | null;
+  /** Set when the view is an agent's own: its name and its own limits and totals. */
+  agent: {
+    name: string;
+    spentToday: string;
+    pendingToday: string;
+    limits: {
+      perTransactionMax: string | null;
+      dailyMax: string | null;
+      hourlyMax: string | null;
+      approvalAbove: string | null;
+    };
+  } | null;
+  hourlyMax: string | null;
+  twoApproversAbove: string | null;
+  newRecipientApproval: boolean;
   ledger: { entries: number; verified: boolean; brokenAt: number | null };
   pending: RequestView[];
   recent: RequestView[];
@@ -150,6 +180,12 @@ export interface EngineOptions {
    * internet. Simulation mode and local tests turn it on.
    */
   allowPrivateNetwork?: boolean;
+  /**
+   * Called after something a person should know about (a payment waiting,
+   * a denial, an alert, the kill switch). Must not block: the engine never
+   * waits for it.
+   */
+  onNotice?: (notice: Notice) => void;
 }
 
 export interface PaymentInput {
@@ -159,6 +195,8 @@ export interface PaymentInput {
   reason?: string;
   /** Who is asking (from the bearer token), never from the request body. */
   agent: string;
+  /** Agent-claimed task or project tag (80 characters at most). */
+  task?: unknown;
 }
 
 export interface X402FetchInput {
@@ -168,6 +206,7 @@ export interface X402FetchInput {
   id?: unknown;
   reason?: unknown;
   agent: string;
+  task?: unknown;
 }
 
 export interface X402FetchResult {
@@ -195,6 +234,21 @@ function urlShapeOk(url: URL, allowPrivateNetwork: boolean): boolean {
     url.protocol === "http:" &&
     LOCAL_HOSTS.has(url.hostname.toLowerCase())
   );
+}
+
+/** The agent's task or project tag: optional text, 80 characters at most. */
+function parseTask(value: unknown): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string") {
+    throw new GuardError("invalid_request", "task must be text (80 characters at most).");
+  }
+  // eslint-disable-next-line no-control-regex
+  const flat = value.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  if (flat.length === 0) return null;
+  if (flat.length > 80) {
+    throw new GuardError("invalid_request", "task must be 80 characters at most.");
+  }
+  return flat;
 }
 
 function hostOf(url: string): string {
@@ -309,6 +363,7 @@ export class GuardEngine {
   private readonly now: () => Date;
   private readonly x402Dir: string;
   private readonly allowPrivateNetwork: boolean;
+  private readonly onNotice: ((notice: Notice) => void) | null;
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(options: EngineOptions) {
@@ -318,6 +373,112 @@ export class GuardEngine {
     this.now = options.now ?? (() => new Date());
     this.x402Dir = options.x402Dir ?? join(dirname(options.ledgerFile), "x402-responses");
     this.allowPrivateNetwork = options.allowPrivateNetwork ?? false;
+    this.onNotice = options.onNotice ?? null;
+  }
+
+  /** Hands a notice to the notifier without ever waiting for it or failing a payment. */
+  private notify(notice: Notice): void {
+    if (!this.onNotice) return;
+    try {
+      this.onNotice(notice);
+    } catch {
+      // A notifier problem must never affect a payment.
+    }
+  }
+
+  private approvalsNeeded(amount: bigint): number {
+    const two = this.policy.twoApproversAbove;
+    return two !== null && amount > two ? 2 : 1;
+  }
+
+  /** Everything evaluatePayment needs about today, this hour, this agent and these vendors. */
+  private contextFor(
+    state: ReplayState,
+    at: string,
+    agent: string,
+    to: string,
+    host: string | null,
+  ): EvalContext {
+    const day = dayOf(at);
+    const hourAgo = new Date(new Date(at).getTime() - 3_600_000).toISOString();
+    const lowerTo = to.toLowerCase();
+    const vendors = this.policy.vendors
+      .filter((v) => (v.kind === "address" ? v.key === lowerTo : host !== null && v.key === host))
+      .map((rule) => ({
+        rule,
+        today: committedOn(state, day, (r) =>
+          rule.kind === "address"
+            ? r.to.toLowerCase() === rule.key
+            : r.payHost !== null && r.payHost === rule.key,
+        ),
+      }));
+    return {
+      frozen: state.frozen,
+      spentToday: spentOn(state, day),
+      pendingToday: pendingOn(state, day),
+      lastHour: committedSince(state, hourAgo),
+      agent,
+      agentToday: committedOn(state, day, (r) => r.agent === agent),
+      agentLastHour: committedSince(state, hourAgo, (r) => r.agent === agent),
+      vendors,
+      newRecipient: neverPaid(state, to),
+    };
+  }
+
+  /** Alerts about spending pace: crossing a share of the daily cap, or the hourly alert line. */
+  private paceAlerts(before: EvalContext, amount: bigint, id: string): void {
+    const dailyMax = this.policy.dailyMax;
+    const { decimals, symbol } = this.policy.asset;
+    const committedBefore = before.spentToday + before.pendingToday;
+    const committedAfter = committedBefore + amount;
+    for (const pct of this.policy.alerts.dailyPercent) {
+      const line = (dailyMax * BigInt(pct)) / 100n;
+      if (committedBefore < line && committedAfter >= line) {
+        this.notify({
+          kind: "daily_threshold",
+          id,
+          text: `Today's spending reached ${pct}% of the daily limit: ${formatAmount(committedAfter, decimals)} of ${formatAmount(dailyMax, decimals)} ${symbol} (settled + waiting).`,
+        });
+      }
+    }
+    const hourly = this.policy.alerts.hourlyAbove;
+    const lastHour = before.lastHour ?? 0n;
+    if (hourly !== null && lastHour <= hourly && lastHour + amount > hourly) {
+      this.notify({
+        kind: "spending_spike",
+        id,
+        text: `Spending spike: ${formatAmount(lastHour + amount, decimals)} ${symbol} in the last hour, above the alert line of ${formatAmount(hourly, decimals)} ${symbol}.`,
+      });
+    }
+  }
+
+  private noticeFor(
+    decision: Decision,
+    view: RequestView,
+  ): void {
+    const who = view.task ? `${view.agent} (task: ${view.task})` : view.agent;
+    const what = `${view.amount} ${view.asset} to ${view.rail === "x402" && view.url ? `${view.url} (${view.to})` : view.to}`;
+    if (decision.outcome === "deny") {
+      this.notify({
+        kind: "payment_denied",
+        id: view.id,
+        text: `Denied: ${who} asked to pay ${what}. ${decision.message}`,
+        reason: view.reason,
+      });
+    } else if (decision.outcome === "approval_required") {
+      const why =
+        decision.reason === "new_recipient"
+          ? "first payment to this address"
+          : view.approvalsNeeded === 2
+            ? "above the two-person approval line"
+            : "above the approval line";
+      this.notify({
+        kind: "approval_needed",
+        id: view.id,
+        text: `Waiting for approval (${why}): ${who} asks to pay ${what}. ${view.approvalsNeeded === 2 ? "Two different people must approve. " : ""}Expires ${view.expiresAt ?? "soon"}.`,
+        reason: view.reason,
+      });
+    }
   }
 
   /**
@@ -378,10 +539,14 @@ export class GuardEngine {
   private view(record: RequestRecord): RequestView {
     const status: ViewStatus =
       record.status === "requested" ? "pending" : record.status;
+    const approvalsNeeded = this.approvalsNeeded(record.amount);
     const ownerPayData =
       this.payer.rail === "vault" &&
       record.rail === "transfer" &&
-      record.status === "pending"
+      record.status === "pending" &&
+      // Two-person approval: the owner's wallet signature is the second
+      // approval, so the calldata appears only after a first person approved.
+      (approvalsNeeded === 1 || record.votes.length >= 1)
         ? encodeFunctionData({
             abi: SPEND_VAULT_ABI,
             functionName: "ownerPay",
@@ -412,6 +577,11 @@ export class GuardEngine {
       simulated: record.simulated,
       denyReason: record.denyReason,
       denyMessage: record.denyMessage,
+      task: record.task,
+      approvalsNeeded,
+      approvals: record.votes.map((v) => ({ ...v })),
+      decidedBy: record.decidedBy,
+      pendingWhy: record.pendingWhy,
     };
   }
 
@@ -495,6 +665,7 @@ export class GuardEngine {
     const reason =
       typeof input.reason === "string" ? input.reason.trim().slice(0, 280) : "";
     const agent = input.agent.trim().slice(0, 64) || "agent";
+    const task = parseTask(input.task);
 
     return this.lock(async () => {
       const now = this.now();
@@ -518,12 +689,8 @@ export class GuardEngine {
         return this.view(existing);
       }
 
-      const day = dayOf(at);
-      const decision = evaluatePayment(this.policy, input.to, amount, {
-        frozen: state.frozen,
-        spentToday: spentOn(state, day),
-        pendingToday: pendingOn(state, day),
-      });
+      const ctx = this.contextFor(state, at, agent, input.to, null);
+      const decision = evaluatePayment(this.policy, input.to, amount, ctx);
       const requested: LedgerEvent = {
         type: "payment_requested",
         id,
@@ -532,6 +699,7 @@ export class GuardEngine {
         to: input.to,
         amount: amount.toString(),
         reason,
+        ...(task !== null ? { task } : {}),
       };
 
       if (decision.outcome === "deny") {
@@ -545,7 +713,9 @@ export class GuardEngine {
             message: decision.message,
           },
         ]);
-        return this.viewOf(this.load(at), id);
+        const view = this.viewOf(this.load(at), id);
+        this.noticeFor(decision, view);
+        return view;
       }
 
       if (decision.outcome === "approval_required") {
@@ -554,13 +724,17 @@ export class GuardEngine {
         ).toISOString();
         appendEvents(this.ledgerFile, [
           requested,
-          { type: "payment_pending", id, at, expiresAt },
+          { type: "payment_pending", id, at, expiresAt, why: decision.reason },
         ]);
-        return this.viewOf(this.load(at), id);
+        const view = this.viewOf(this.load(at), id);
+        this.paceAlerts(ctx, amount, id);
+        this.noticeFor(decision, view);
+        return view;
       }
 
       // Allowed: record the request, then pay.
       appendEvents(this.ledgerFile, [requested]);
+      this.paceAlerts(ctx, amount, id);
       await this.settle(id, input.to, amount, reason, false);
       return this.viewOf(this.load(this.now().toISOString()), id);
     });
@@ -810,6 +984,7 @@ export class GuardEngine {
       typeof input.reason === "string" ? input.reason.trim().slice(0, 280) : "";
     const agent =
       typeof input.agent === "string" ? input.agent.trim().slice(0, 64) || "agent" : "agent";
+    const task = parseTask(input.task);
     let requestedId: string | null = null;
     if (input.id !== undefined && input.id !== null && input.id !== "") {
       if (typeof input.id !== "string" || !REQUEST_ID.test(input.id)) {
@@ -891,12 +1066,9 @@ export class GuardEngine {
       if (existing) return this.replayX402(existing, { agent, target });
 
       // allowHosts was already enforced on every hop before the guard got here.
-      const day = dayOf(at);
-      const decision: Decision = evaluatePayment(this.policy, payTo, amount, {
-        frozen: state.frozen,
-        spentToday: spentOn(state, day),
-        pendingToday: pendingOn(state, day),
-      });
+      const payHost = hostOf(first.url || target.url);
+      const ctx = this.contextFor(state, at, agent, payTo, payHost);
+      const decision: Decision = evaluatePayment(this.policy, payTo, amount, ctx);
       const meta: X402RequestMeta = {
         url: target.url,
         method: target.method,
@@ -911,6 +1083,8 @@ export class GuardEngine {
         amount: amount.toString(),
         reason,
         x402: meta,
+        ...(payHost ? { payHost } : {}),
+        ...(task !== null ? { task } : {}),
       };
 
       if (decision.outcome === "deny") {
@@ -924,7 +1098,9 @@ export class GuardEngine {
             message: decision.message,
           },
         ]);
-        return { payment: this.viewOf(this.load(at), id), http: null };
+        const view = this.viewOf(this.load(at), id);
+        this.noticeFor(decision, view);
+        return { payment: view, http: null };
       }
       if (decision.outcome === "approval_required") {
         const expiresAt = new Date(
@@ -932,12 +1108,16 @@ export class GuardEngine {
         ).toISOString();
         appendEvents(this.ledgerFile, [
           requested,
-          { type: "payment_pending", id, at, expiresAt },
+          { type: "payment_pending", id, at, expiresAt, why: decision.reason },
         ]);
-        return { payment: this.viewOf(this.load(at), id), http: null };
+        const view = this.viewOf(this.load(at), id);
+        this.paceAlerts(ctx, amount, id);
+        this.noticeFor(decision, view);
+        return { payment: view, http: null };
       }
 
       appendEvents(this.ledgerFile, [requested]);
+      this.paceAlerts(ctx, amount, id);
       // Pay the URL that actually asked for payment, the way it was asked (after any redirects).
       const payTarget = finalTarget(first);
       const http = await this.payX402(id, payTarget, challenge, requirement, domain, amount);
@@ -998,6 +1178,12 @@ export class GuardEngine {
       if (res.url && !this.hostAllowed(res.url)) {
         throw new X402PaymentError(
           `Payments to ${hostOf(res.url)} are not allowed by the policy's allowHosts. Nothing was paid.`,
+          false,
+        );
+      }
+      if (record.payHost && hostOf(res.url || meta.url) !== record.payHost) {
+        throw new X402PaymentError(
+          `The payment request now comes from another site (${hostOf(res.url || meta.url)}, approved: ${record.payHost}). Nothing was paid; ask the agent to request again.`,
           false,
         );
       }
@@ -1063,8 +1249,17 @@ export class GuardEngine {
 
   // ------------------------------------------------------------- shared --
 
-  /** A person approves or denies a pending request. Approval pays it. */
-  async decide(id: string, decision: "approve" | "deny"): Promise<RequestView> {
+  /**
+   * A person approves or denies a pending request. Approval pays it, unless
+   * two different people must approve (policy.twoApproversAbove): then the
+   * first approval is recorded as a vote and the request keeps waiting.
+   * `by` is the person's name, from their admin token.
+   */
+  async decide(
+    id: string,
+    decision: "approve" | "deny",
+    by = "admin",
+  ): Promise<RequestView> {
     return this.lock(async () => {
       const at = this.now().toISOString();
       const state = this.load(at);
@@ -1080,7 +1275,7 @@ export class GuardEngine {
         );
       }
       if (decision === "deny") {
-        appendEvents(this.ledgerFile, [{ type: "approval_denied", id, at }]);
+        appendEvents(this.ledgerFile, [{ type: "approval_denied", id, at, by }]);
         return this.viewOf(this.load(at), id);
       }
       if (state.frozen) {
@@ -1090,13 +1285,41 @@ export class GuardEngine {
           409,
         );
       }
-      appendEvents(this.ledgerFile, [{ type: "approval_approved", id, at }]);
+      if (this.approvalsNeeded(record.amount) === 2) {
+        if (record.votes.some((v) => v.by === by)) {
+          throw new GuardError(
+            "already_approved",
+            "You already approved this payment. A second, different person must approve it.",
+            409,
+          );
+        }
+        if (record.votes.length === 0) {
+          appendEvents(this.ledgerFile, [{ type: "approval_vote", id, at, by }]);
+          const view = this.viewOf(this.load(at), id);
+          this.notify({
+            kind: "approval_vote",
+            id,
+            text: `${by} approved ${view.amount} ${view.asset} to ${view.to} requested by ${view.agent}. A second person must approve before it is paid.`,
+            reason: view.reason,
+          });
+          return view;
+        }
+      }
+      appendEvents(this.ledgerFile, [{ type: "approval_approved", id, at, by }]);
       if (record.rail === "x402") {
         await this.completeApprovedX402(id, record);
       } else {
         await this.settle(id, record.to, record.amount, record.reason, true);
       }
-      return this.viewOf(this.load(this.now().toISOString()), id);
+      const view = this.viewOf(this.load(this.now().toISOString()), id);
+      if (view.status === "failed") {
+        this.notify({
+          kind: "payment_failed",
+          id,
+          text: `Approved by ${by}, but the payment of ${view.amount} ${view.asset} to ${view.to} failed: ${view.denyMessage ?? "unknown error"}`,
+        });
+      }
+      return view;
     });
   }
 
@@ -1107,7 +1330,7 @@ export class GuardEngine {
    * vault, byOwner=true, this recipient, amount and request id) before
    * recording it. The owner's key never touches the guard.
    */
-  async approveWithTxHash(id: string, txHash: unknown): Promise<RequestView> {
+  async approveWithTxHash(id: string, txHash: unknown, by = "admin"): Promise<RequestView> {
     if (typeof txHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
       throw new GuardError(
         "invalid_request",
@@ -1163,15 +1386,17 @@ export class GuardEngine {
           409,
         );
       }
+      // Recorded as it happened on-chain, even if a two-person rule was not
+      // met: the money already moved. The console only offers the owner's
+      // signature after a first approval; see README (vault mode).
       appendEvents(this.ledgerFile, [
-        { type: "approval_approved", id, at, txHash },
+        { type: "approval_approved", id, at, txHash, by },
         { type: "payment_settled", id, at, txHash, simulated: false },
       ]);
       return this.viewOf(this.load(this.now().toISOString()), id);
     });
   }
 
-  /** The kill switch: frozen means no payment is signed until turned off. */
   /**
    * The kill switch. It does not queue behind payments: it is written at
    * once, and every payment checks it again right before money moves. A
@@ -1182,15 +1407,25 @@ export class GuardEngine {
     appendEvents(this.ledgerFile, [
       { type: "kill_switch", at: this.now().toISOString(), on, by },
     ]);
+    this.notify({
+      kind: "kill_switch",
+      text: on
+        ? `${by} turned the kill switch ON: all spending is frozen.`
+        : `${by} turned the kill switch off: spending is live again.`,
+    });
     return this.statusView();
   }
 
-  /** Read-only views do not queue either: the console stays live during a slow payment. */
-  async status(): Promise<StatusView> {
-    return this.statusView();
+  /**
+   * Read-only views do not queue either: the console stays live during a
+   * slow payment. With `agent`, the view is that agent's own: only its
+   * requests, and its own limits and totals.
+   */
+  async status(options: { agent?: string } = {}): Promise<StatusView> {
+    return this.statusView(options.agent);
   }
 
-  private statusView(): StatusView {
+  private statusView(agentName?: string): StatusView {
     const at = this.now().toISOString();
     const state = this.peek(at);
     const day = dayOf(at);
@@ -1201,7 +1436,9 @@ export class GuardEngine {
     const committed = spent + pending;
     const remaining =
       this.policy.dailyMax > committed ? this.policy.dailyMax - committed : 0n;
-    const records = [...state.requests.values()];
+    const records = [...state.requests.values()].filter(
+      (r) => agentName === undefined || r.agent === agentName,
+    );
     const pendingList = records
       .filter((r) => r.status === "pending")
       .sort((a, b) => a.requestedAt.localeCompare(b.requestedAt))
@@ -1255,15 +1492,61 @@ export class GuardEngine {
         verified: verify.ok,
         brokenAt: verify.ok ? null : verify.seq,
       },
+      agent:
+        agentName === undefined
+          ? null
+          : (() => {
+              const own = (r: RequestRecord) => r.agent === agentName;
+              const limits = this.policy.agents[agentName];
+              const fmt = (v: bigint | null | undefined) =>
+                v === null || v === undefined ? null : formatAmount(v, decimals);
+              let ownSpent = 0n;
+              let ownPending = 0n;
+              for (const r of state.requests.values()) {
+                if (!own(r) || dayOf(r.requestedAt) !== day) continue;
+                if (r.status === "pending") ownPending += r.amount;
+                else if (r.status === "settled" || (r.status === "failed" && r.counted)) ownSpent += r.amount;
+              }
+              return {
+                name: agentName,
+                spentToday: formatAmount(ownSpent, decimals),
+                pendingToday: formatAmount(ownPending, decimals),
+                limits: {
+                  perTransactionMax: fmt(limits?.perTransactionMax),
+                  dailyMax: fmt(limits?.dailyMax),
+                  hourlyMax: fmt(limits?.hourlyMax),
+                  approvalAbove: fmt(limits?.approvalAbove),
+                },
+              };
+            })(),
+      hourlyMax:
+        this.policy.hourlyMax === null ? null : formatAmount(this.policy.hourlyMax, decimals),
+      twoApproversAbove:
+        this.policy.twoApproversAbove === null
+          ? null
+          : formatAmount(this.policy.twoApproversAbove, decimals),
+      newRecipientApproval: this.policy.newRecipientApproval,
       pending: pendingList,
       recent,
     };
   }
 
-  async getRequest(id: string): Promise<RequestView | null> {
+  /** One request. With `agent`, only that agent's own requests are found. */
+  async getRequest(id: string, options: { agent?: string } = {}): Promise<RequestView | null> {
     const state = this.peek(this.now().toISOString());
     const record = state.requests.get(id);
-    return record ? this.view(record) : null;
+    if (!record) return null;
+    if (options.agent !== undefined && record.agent !== options.agent) return null;
+    return this.view(record);
+  }
+
+  /** The replayed ledger with closed approval windows shown as expired (read only). */
+  snapshot(): ReplayState {
+    return this.peek(this.now().toISOString());
+  }
+
+  get policyInUse(): Policy {
+    return this.policy;
   }
 
   async verify(): Promise<VerifyResult> {
