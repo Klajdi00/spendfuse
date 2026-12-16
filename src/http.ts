@@ -12,6 +12,7 @@ import {
 } from "node:http";
 import type { Config } from "./config.ts";
 import { GuardEngine, GuardError } from "./engine.ts";
+import { exportCsv, monthlyReport, receiptOf, type ExportStyle } from "./finance.ts";
 import { readLedger, verifyLedger } from "./ledger.ts";
 
 export interface GuardServer {
@@ -21,7 +22,11 @@ export interface GuardServer {
 
 const MAX_BODY_BYTES = 64 * 1024;
 
-type Role = "none" | "agent" | "admin";
+/** Who is calling: the role and the name tied to the token. */
+interface Caller {
+  role: "agent" | "admin";
+  name: string;
+}
 
 function tokenOf(req: IncomingMessage): string | null {
   const header = req.headers.authorization;
@@ -38,31 +43,41 @@ function sameToken(given: string | null, expected: string): boolean {
   return timingSafeEqual(a, b);
 }
 
-function roleOf(req: IncomingMessage, config: Config): Role {
+function callerOf(req: IncomingMessage, config: Config): Caller | null {
   const token = tokenOf(req);
-  if (sameToken(token, config.adminToken)) return "admin";
-  if (sameToken(token, config.agentToken)) return "agent";
-  return "none";
+  // Every token is compared (no early exit), so timing says nothing about which one matched.
+  let found: Caller | null = null;
+  const check = (expected: string, caller: Caller) => {
+    if (expected && sameToken(token, expected) && !found) found = caller;
+  };
+  check(config.adminToken, { role: "admin", name: "admin" });
+  for (const a of config.admins ?? []) check(a.token, { role: "admin", name: a.name });
+  check(config.agentToken, { role: "agent", name: "agent" });
+  for (const a of config.agents ?? []) check(a.token, { role: "agent", name: a.name });
+  return found;
 }
 
 function requireRole(
   req: IncomingMessage,
   config: Config,
   allowed: Array<"agent" | "admin">,
-): Role {
-  const role = roleOf(req, config);
-  if (role === "none") {
+): Caller {
+  const caller = callerOf(req, config);
+  if (!caller) {
     throw new GuardError("unauthorized", "Missing or wrong bearer token.", 401);
   }
-  if (!allowed.includes(role)) {
+  if (!allowed.includes(caller.role)) {
     throw new GuardError(
       "forbidden",
       "This token cannot do that: the admin token is needed.",
       403,
     );
   }
-  return role;
+  return caller;
 }
+
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
 
 async function readJson(req: IncomingMessage): Promise<unknown> {
   const type = (req.headers["content-type"] ?? "").toLowerCase();
@@ -111,6 +126,7 @@ export function createGuardServer(config: Config): GuardServer {
     policy: config.policy,
     payer: config.payer,
     allowPrivateNetwork: config.allowPrivateNetwork,
+    ...(config.notifier ? { onNotice: (n) => config.notifier!.send(n) } : {}),
   });
   const consolePath = new URL("./web/console.html", import.meta.url);
 
@@ -154,12 +170,16 @@ export function createGuardServer(config: Config): GuardServer {
       return;
     }
     if (method === "GET" && path === "/api/status") {
-      requireRole(req, config, ["agent", "admin"]);
-      sendJson(res, 200, await engine.status());
+      const caller = requireRole(req, config, ["agent", "admin"]);
+      sendJson(
+        res,
+        200,
+        await engine.status(caller.role === "agent" ? { agent: caller.name } : {}),
+      );
       return;
     }
     if (method === "POST" && path === "/api/payments") {
-      const role = requireRole(req, config, ["agent", "admin"]);
+      const caller = requireRole(req, config, ["agent", "admin"]);
       const body = await readJson(req);
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         throw new GuardError("invalid_request", "Send a JSON object with to and amount.");
@@ -170,16 +190,20 @@ export function createGuardServer(config: Config): GuardServer {
         to: typeof input.to === "string" ? input.to : "",
         amount: typeof input.amount === "string" ? input.amount : "",
         reason: typeof input.reason === "string" ? input.reason : undefined,
-        agent: role === "admin" ? "console" : "agent",
+        task: input.task,
+        agent: caller.role === "admin" ? "console" : caller.name,
       });
       sendJson(res, 200, view);
       return;
     }
     const paymentMatch = /^\/api\/payments\/([^/]+)$/.exec(path);
     if (method === "GET" && paymentMatch) {
-      requireRole(req, config, ["agent", "admin"]);
+      const caller = requireRole(req, config, ["agent", "admin"]);
       const id = decodeURIComponent(paymentMatch[1]);
-      const view = await engine.getRequest(id);
+      const view = await engine.getRequest(
+        id,
+        caller.role === "agent" ? { agent: caller.name } : {},
+      );
       if (!view) {
         throw new GuardError("not_found", `No payment request with id ${id}.`, 404);
       }
@@ -187,7 +211,7 @@ export function createGuardServer(config: Config): GuardServer {
       return;
     }
     if (method === "POST" && path === "/api/x402/fetch") {
-      const role = requireRole(req, config, ["agent", "admin"]);
+      const caller = requireRole(req, config, ["agent", "admin"]);
       const body = await readJson(req);
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         throw new GuardError("invalid_request", "Send a JSON object with url.");
@@ -199,16 +223,20 @@ export function createGuardServer(config: Config): GuardServer {
         body: input.body,
         id: input.id,
         reason: input.reason,
-        agent: role === "admin" ? "console" : "agent",
+        task: input.task,
+        agent: caller.role === "admin" ? "console" : caller.name,
       });
       sendJson(res, 200, result);
       return;
     }
     const x402ResultMatch = /^\/api\/x402\/result\/([^/]+)$/.exec(path);
     if (method === "GET" && x402ResultMatch) {
-      requireRole(req, config, ["agent", "admin"]);
+      const caller = requireRole(req, config, ["agent", "admin"]);
       const id = decodeURIComponent(x402ResultMatch[1]);
-      const view = await engine.getRequest(id);
+      const view = await engine.getRequest(
+        id,
+        caller.role === "agent" ? { agent: caller.name } : {},
+      );
       if (!view || view.rail !== "x402") {
         throw new GuardError("not_found", `No x402 request with id ${id}.`, 404);
       }
@@ -220,7 +248,7 @@ export function createGuardServer(config: Config): GuardServer {
     }
     const approvalMatch = /^\/api\/admin\/approvals\/([^/]+)$/.exec(path);
     if (method === "POST" && approvalMatch) {
-      requireRole(req, config, ["admin"]);
+      const caller = requireRole(req, config, ["admin"]);
       const id = decodeURIComponent(approvalMatch[1]);
       const body = await readJson(req);
       const fields =
@@ -238,14 +266,14 @@ export function createGuardServer(config: Config): GuardServer {
       // SpendVault.ownerPay in their own wallet; the guard verifies the
       // transaction on-chain instead of holding an owner key.
       if (decision === "approve" && fields.txHash !== undefined) {
-        sendJson(res, 200, await engine.approveWithTxHash(id, fields.txHash));
+        sendJson(res, 200, await engine.approveWithTxHash(id, fields.txHash, caller.name));
         return;
       }
-      sendJson(res, 200, await engine.decide(id, decision));
+      sendJson(res, 200, await engine.decide(id, decision, caller.name));
       return;
     }
     if (method === "POST" && path === "/api/admin/kill") {
-      requireRole(req, config, ["admin"]);
+      const caller = requireRole(req, config, ["admin"]);
       const body = await readJson(req);
       const on =
         body && typeof body === "object" && !Array.isArray(body)
@@ -254,7 +282,62 @@ export function createGuardServer(config: Config): GuardServer {
       if (typeof on !== "boolean") {
         throw new GuardError("invalid_request", "on must be true or false.");
       }
-      sendJson(res, 200, await engine.setFreeze(on, "admin"));
+      sendJson(res, 200, await engine.setFreeze(on, caller.name));
+      return;
+    }
+    const receiptMatch = /^\/api\/admin\/receipts\/([^/]+)$/.exec(path);
+    if (method === "GET" && receiptMatch) {
+      requireRole(req, config, ["admin"]);
+      const id = decodeURIComponent(receiptMatch[1]);
+      const record = engine.snapshot().requests.get(id);
+      if (!record) throw new GuardError("not_found", `No payment request with id ${id}.`, 404);
+      const receipt = receiptOf(config.policy, record);
+      if (!receipt) {
+        throw new GuardError(
+          "not_settled",
+          `Request ${id} is ${record.status}: only a settled payment has a receipt.`,
+          409,
+        );
+      }
+      sendJson(res, 200, receipt);
+      return;
+    }
+    if (method === "GET" && path === "/api/admin/export") {
+      requireRole(req, config, ["admin"]);
+      const style = url.searchParams.get("style") ?? "generic";
+      if (style !== "generic" && style !== "xero" && style !== "quickbooks") {
+        throw new GuardError("invalid_request", "style must be generic, xero or quickbooks.");
+      }
+      const today = new Date().toISOString().slice(0, 10);
+      const from = url.searchParams.get("from") ?? `${today.slice(0, 7)}-01`;
+      const to = url.searchParams.get("to") ?? today;
+      if (!DAY.test(from) || !DAY.test(to) || from > to) {
+        throw new GuardError(
+          "invalid_request",
+          "from and to must be days written YYYY-MM-DD, with from on or before to.",
+        );
+      }
+      const text = exportCsv(config.policy, engine.snapshot(), {
+        style: style as ExportStyle,
+        from,
+        to,
+      });
+      res.writeHead(200, {
+        "Content-Type": "text/csv; charset=utf-8",
+        "Content-Disposition": `attachment; filename="spendfuse-${style}-${from}-to-${to}.csv"`,
+        "Cache-Control": "no-store",
+        "Content-Length": Buffer.byteLength(text),
+      });
+      res.end(text);
+      return;
+    }
+    if (method === "GET" && path === "/api/admin/report") {
+      requireRole(req, config, ["admin"]);
+      const month = url.searchParams.get("month") ?? new Date().toISOString().slice(0, 7);
+      if (!MONTH.test(month)) {
+        throw new GuardError("invalid_request", "month must be written YYYY-MM.");
+      }
+      sendJson(res, 200, monthlyReport(config.policy, engine.snapshot(), month));
       return;
     }
     if (method === "GET" && path === "/api/admin/ledger") {

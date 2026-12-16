@@ -171,6 +171,18 @@
       .row-side a:hover { text-decoration: underline; }
       .ledger-foot { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
 
+      .tag { display: inline-block; font-size: 11.5px; font-weight: 700; padding: 1px 8px; border-radius: 999px; background: rgba(120, 160, 255, 0.12); color: #b9ccff; margin-left: 6px; }
+      .why { font-size: 12.5px; font-weight: 700; color: var(--amber); margin: 6px 0 0; }
+      .agent-claim { color: var(--muted); font-size: 11.5px; font-weight: 600; }
+      .finance { margin-top: 14px; }
+      .finance-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+      .finance-grid select { width: 100%; height: 44px; border-radius: 12px; border: 1px solid var(--line); background: var(--bg); color: var(--text); padding: 0 10px; }
+      .report { margin-top: 12px; font-size: 14px; }
+      .report table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+      .report th, .report td { text-align: left; padding: 6px 4px; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+      .report th { font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+      @media (max-width: 760px) { .finance-grid { grid-template-columns: 1fr; } }
+
       .toast {
         position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%);
         background: #1c2330; border: 1px solid #344052; color: var(--text);
@@ -253,6 +265,9 @@
             <ul class="limits">
               <li><span class="muted">Per payment</span><b id="limit-per-tx">—</b></li>
               <li><span class="muted">Needs approval above</span><b id="limit-approval">—</b></li>
+              <li id="limit-two-row" hidden><span class="muted">Two people above</span><b id="limit-two">—</b></li>
+              <li id="limit-hourly-row" hidden><span class="muted">Per hour</span><b id="limit-hourly">—</b></li>
+              <li id="limit-new-row" hidden><span class="muted">New recipients</span><b>need approval</b></li>
               <li><span class="muted">Rail</span><b id="rail">—</b></li>
             </ul>
           </div>
@@ -315,6 +330,44 @@
             <span id="ledger-foot">—</span>
             <span>Every event is hash-chained in the audit log.</span>
           </div>
+        </section>
+
+        <section class="card finance" aria-labelledby="finance-title">
+          <div class="section-head">
+            <h2 id="finance-title">Finance</h2>
+            <span class="muted sm">Reasons and task tags are written by the agent and not verified.</span>
+          </div>
+          <div class="finance-grid">
+            <form id="report-form" class="form-grid" novalidate>
+              <div class="field">
+                <label for="report-month">Monthly report</label>
+                <input id="report-month" type="text" class="mono" placeholder="YYYY-MM" autocomplete="off" />
+              </div>
+              <button class="btn btn-block" type="submit">Show the report</button>
+            </form>
+            <form id="export-form" class="form-grid" novalidate>
+              <div class="two">
+                <div class="field">
+                  <label for="export-from">From</label>
+                  <input id="export-from" type="text" class="mono" placeholder="YYYY-MM-DD" autocomplete="off" />
+                </div>
+                <div class="field">
+                  <label for="export-to">To</label>
+                  <input id="export-to" type="text" class="mono" placeholder="YYYY-MM-DD" autocomplete="off" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="export-style">Spreadsheet (CSV)</label>
+                <select id="export-style">
+                  <option value="generic">Everything, for your own spreadsheet</option>
+                  <option value="xero">Xero bank statement (real payments only)</option>
+                  <option value="quickbooks">QuickBooks bank upload (real payments only)</option>
+                </select>
+              </div>
+              <button class="btn btn-block" type="submit">Download CSV</button>
+            </form>
+          </div>
+          <div id="report" class="report" hidden></div>
         </section>
       </main>
     </div>
@@ -423,6 +476,11 @@
         $("pending-head-count").textContent = s.pendingCount + " pending";
 
         $("limit-per-tx").textContent = s.limits.perTransactionMax + " " + symbol;
+        $("limit-two-row").hidden = !s.twoApproversAbove;
+        $("limit-two").textContent = (s.twoApproversAbove || "") + " " + symbol;
+        $("limit-hourly-row").hidden = !s.hourlyMax;
+        $("limit-hourly").textContent = (s.hourlyMax || "") + " " + symbol;
+        $("limit-new-row").hidden = !s.newRecipientApproval;
         $("limit-approval").textContent = s.limits.approvalAbove === null ? "never (not recommended)" : s.limits.approvalAbove + " " + symbol;
         $("rail").textContent = symbol + " on " + s.network;
 
@@ -440,7 +498,11 @@
           li.className = "request";
           li.dataset.id = p.id;
           const actions = [];
-          if (s.vaultAddress && p.ownerPayData) {
+          const needsTwo = p.approvalsNeeded === 2;
+          const firstBy = p.approvals && p.approvals.length ? p.approvals[0].by : null;
+          if (needsTwo && !firstBy) {
+            actions.push('<button class="btn btn-approve btn-sm" type="button" data-action="approve" data-id="' + esc(p.id) + '">Approve (1 of 2)</button>');
+          } else if (s.vaultAddress && p.ownerPayData) {
             actions.push('<button class="btn btn-approve btn-sm" type="button" data-action="wallet-approve" data-id="' + esc(p.id) + '">Approve &amp; sign in wallet</button>');
             if (s.vaultOwnerKey) actions.push('<button class="btn btn-sm" type="button" data-action="approve" data-id="' + esc(p.id) + '">Approve with guard key</button>');
           } else {
@@ -450,10 +512,12 @@
           li.innerHTML =
             '<div class="request-top">' +
               '<div><div class="request-amount">' + esc(p.amount) + ' <small>' + esc(p.asset) + '</small></div>' +
-              '<div class="request-meta">' + esc(p.agent) + " · " + esc(when(p.requestedAt)) + " · " + esc(countdown(p.expiresAt)) + "</div></div>" +
+              '<div class="request-meta">' + esc(p.agent) + (p.task ? '<span class="tag" title="Agent-claimed task">' + esc(p.task) + "</span>" : "") + " · " + esc(when(p.requestedAt)) + " · " + esc(countdown(p.expiresAt)) + "</div></div>" +
               '<div class="request-meta">' + esc(p.id) + "</div>" +
             "</div>" +
-            (p.reason ? '<p class="request-reason">' + esc(p.reason) + "</p>" : "") +
+            (p.pendingWhy === "new_recipient" ? '<p class="why">First payment to this address: a person must check it.</p>' : "") +
+            (needsTwo ? '<p class="why">' + (firstBy ? "Approved by " + esc(firstBy) + ". A second, different person must approve." : "Two different people must approve this payment.") + "</p>" : "") +
+            (p.reason ? '<p class="request-reason">' + esc(p.reason) + ' <span class="agent-claim">(agent\'s words)</span></p>' : "") +
             '<p class="request-to" style="margin: 6px 0 0">to ' + esc(p.to) + "</p>" +
             (s.vaultAddress && p.ownerPayData
               ? '<p class="request-meta" style="margin: 6px 0 0">Signed by the vault owner\'s wallet (SpendVault.ownerPay). The guard never holds the owner key.</p>'
@@ -477,15 +541,18 @@
                 ? "<span>" + esc(short(r.txHash)) + "</span>"
                 : "";
           const detail = r.denyMessage ? '<div class="row-sub">' + esc(r.denyMessage) + "</div>" : "";
+          const approvedBy = [...(r.approvals || []).map((a) => a.by), ...(r.decidedBy && r.approvedAt ? [r.decidedBy] : [])];
+          const receiptBtn = r.status === "settled" ? '<br><button class="link-btn" type="button" data-receipt="' + esc(r.id) + '">Receipt</button>' : "";
           const rail = r.rail === "x402" && r.url ? "x402 → " + esc(r.url) + "<br>" : "";
           li.innerHTML =
             '<div><span class="pill pill-' + esc(r.status) + '">' + esc(label) + "</span></div>" +
             '<div class="row-main">' +
-              '<div class="row-title"><span class="amt">' + esc(r.amount) + " " + esc(r.asset) + "</span> → " + esc(r.agent) + (r.rail === "x402" ? " · x402" : "") + "</div>" +
+              '<div class="row-title"><span class="amt">' + esc(r.amount) + " " + esc(r.asset) + "</span> → " + esc(r.agent) + (r.rail === "x402" ? " · x402" : "") + (r.task ? '<span class="tag" title="Agent-claimed task">' + esc(r.task) + "</span>" : "") + "</div>" +
+              (approvedBy.length ? '<div class="row-sub">Approved by ' + esc(approvedBy.join(" + ")) + "</div>" : "") +
               '<div class="row-sub">' + rail + "<code>" + esc(r.to) + "</code>" + (r.reason ? " · " + esc(r.reason) : "") + "</div>" +
               detail +
             "</div>" +
-            '<div class="row-side">' + esc(when(r.requestedAt)) + "<br>" + side + "</div>";
+            '<div class="row-side">' + esc(when(r.requestedAt)) + "<br>" + side + receiptBtn + "</div>";
           rows.appendChild(li);
         }
 
@@ -613,7 +680,8 @@
               body: JSON.stringify({ decision: action === "approve" ? "approve" : "deny" }),
             });
           }
-          if (res.status === "settled") flash("Approved and paid ✓" + (res.simulated ? " (simulated)" : " (verified on-chain)"), "ok");
+          if (res.status === "pending" && res.approvalsNeeded === 2) flash("Your approval is recorded. A second person must approve before it is paid.", "ok");
+          else if (res.status === "settled") flash("Approved and paid ✓" + (res.simulated ? " (simulated)" : " (verified on-chain)"), "ok");
           else if (res.status === "failed") flash("Approved, but the payment failed: " + (res.denyMessage || "unknown error"), "err");
           else if (res.status === "denied") flash("Denied. The agent gets a clear no.", "ok");
         } catch (error) {
@@ -678,6 +746,96 @@
           busy = false;
           $("test-submit").disabled = false;
           await refresh();
+        }
+      });
+
+      // ---- Finance: receipts, monthly report, CSV export (admin token).
+      const today = new Date().toISOString().slice(0, 10);
+      $("report-month").value = today.slice(0, 7);
+      $("export-from").value = today.slice(0, 7) + "-01";
+      $("export-to").value = today;
+
+      function receiptHtml(r) {
+        const row = (k, v) => (v ? "<tr><th>" + esc(k) + "</th><td>" + esc(v) + "</td></tr>" : "");
+        return "<!doctype html><html><head><meta charset='utf-8'><title>Receipt " + esc(r.receiptNumber) + "</title>" +
+          "<style>body{font:14px system-ui,sans-serif;max-width:640px;margin:40px auto;color:#111}h1{font-size:20px}th{text-align:left;color:#555;padding:6px 12px 6px 0;vertical-align:top;font-weight:600}td{padding:6px 0;word-break:break-all}.note{color:#666;font-size:12px;margin-top:24px}</style></head><body>" +
+          "<h1>Payment receipt</h1><table>" +
+          row("Receipt", r.receiptNumber) + row("Paid at (UTC)", r.paidAt) + row("Amount", r.amount + " " + r.asset) +
+          row("Network", r.network + " (chain " + r.chainId + ")") + row("Vendor", r.vendor) + row("Recipient address", r.recipientAddress) +
+          row("Resource", r.url) + row("Paid by agent", r.agent) + row("Task (agent-claimed)", r.taskAgentClaimed) +
+          row("Reason (agent-claimed)", r.reasonAgentClaimed) +
+          row("Approved by", (r.approvals || []).map((a) => a.by + " at " + a.at).join("; ")) +
+          row("Transaction", r.transaction) + row("Explorer", r.explorerUrl) + row("Request id", r.requestId) +
+          "</table>" + (r.simulated ? "<p><b>SIMULATED: no real money moved.</b></p>" : "") +
+          "<p class='note'>Issued by SpendFuse from its hash-chained audit log. Agent-claimed fields were written by the AI agent and are not verified.</p>" +
+          "<script>window.print()<\/script></body></html>";
+      }
+
+      $("activity-list").addEventListener("click", async (event) => {
+        const button = event.target.closest("button[data-receipt]");
+        if (!button) return;
+        const win = window.open("", "_blank");
+        try {
+          const r = await api("/api/admin/receipts/" + encodeURIComponent(button.dataset.receipt));
+          if (!win) throw new Error("Allow pop-ups for this page to open the receipt.");
+          win.document.open();
+          win.document.write(receiptHtml(r));
+          win.document.close();
+        } catch (error) {
+          if (win) win.close();
+          flash(error.message, "err");
+        }
+      });
+
+      $("report-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const box = $("report");
+        try {
+          const r = await api("/api/admin/report?month=" + encodeURIComponent($("report-month").value.trim()));
+          const table = (title, head, rows) =>
+            rows.length
+              ? "<table><tr>" + head.map((h) => "<th>" + esc(h) + "</th>").join("") + "</tr>" +
+                rows.map((cells) => "<tr>" + cells.map((c) => "<td>" + esc(c) + "</td>").join("") + "</tr>").join("") + "</table>"
+              : '<p class="muted sm">' + esc(title) + ": none.</p>";
+          const t = r.totals;
+          box.innerHTML =
+            "<p><b>" + esc(r.month) + "</b> · spent " + esc(t.spent) + " " + esc(r.asset) +
+            (t.spentSimulated !== "0" ? " (+ " + esc(t.spentSimulated) + " simulated)" : "") +
+            " · " + esc(t.requests) + " requests: " + esc(t.settled) + " paid, " + esc(t.denied) + " denied, " +
+            esc(t.failed) + " failed, " + esc(t.expired) + " expired, " + esc(t.pending) + " waiting · " +
+            esc(t.approvedByPeople) + " approved by a person</p>" +
+            table("By agent", ["Agent", "Spent", "Payments"], r.byAgent.map((a) => [a.agent, a.spent, a.payments])) +
+            table("By vendor", ["Vendor", "Spent", "Payments"], r.byVendor.map((v) => [v.vendor, v.spent, v.payments])) +
+            table("Denials", ["Rule", "Count"], r.denials.map((d) => [d.reason, d.count]));
+          box.hidden = false;
+        } catch (error) {
+          flash(error.message, "err");
+        }
+      });
+
+      $("export-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const style = $("export-style").value;
+        const from = $("export-from").value.trim();
+        const to = $("export-to").value.trim();
+        try {
+          const res = await fetch("/api/admin/export?style=" + encodeURIComponent(style) + "&from=" + encodeURIComponent(from) + "&to=" + encodeURIComponent(to), {
+            headers: { Authorization: "Bearer " + token() },
+          });
+          if (!res.ok) {
+            const body = await res.json().catch(() => ({}));
+            throw new Error(body.message || "Export failed (" + res.status + ")");
+          }
+          const blob = await res.blob();
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = "spendfuse-" + style + "-" + from + "-to-" + to + ".csv";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+        } catch (error) {
+          flash(error.message, "err");
         }
       });
 

@@ -87,6 +87,10 @@ server.registerTool(
         .string()
         .optional()
         .describe("Why the agent wants to pay. Shown to the person who approves."),
+      task: z
+        .string()
+        .optional()
+        .describe("Optional task or project tag (80 characters at most), e.g. the ticket you are working on. Shown to approvers and in finance exports."),
       request_id: z
         .string()
         .optional()
@@ -95,11 +99,12 @@ server.registerTool(
         ),
     },
   },
-  async ({ to, amount, reason, request_id }) => {
+  async ({ to, amount, reason, task, request_id }) => {
     const result = await call("POST", "/api/payments", {
       to,
       amount,
       reason,
+      task,
       id: request_id,
     });
     return reply(result);
@@ -132,18 +137,23 @@ server.registerTool(
         .optional()
         .describe('For POST: the JSON request body as text (64 KB at most).'),
       reason: z.string().optional().describe("Why the agent wants this resource; shown to the approver."),
+      task: z
+        .string()
+        .optional()
+        .describe("Optional task or project tag (80 characters at most), e.g. the ticket you are working on. Shown to approvers and in finance exports."),
       request_id: z
         .string()
         .optional()
         .describe("Your own id for this fetch (1-64 letters, digits, hyphens or underscores). Retrying with the same id never pays twice."),
     },
   },
-  async ({ url, method, body, reason, request_id }) => {
+  async ({ url, method, body, reason, task, request_id }) => {
     const result = await call("POST", "/api/x402/fetch", {
       url,
       method,
       body,
       reason,
+      task,
       id: request_id,
     });
     return reply(result);
@@ -167,7 +177,7 @@ server.registerTool(
   {
     title: "Guard status",
     description:
-      "See whether spending is frozen, today's budget (spent, waiting, remaining), the policy limits and what is waiting for human approval.",
+      "See whether spending is frozen, today's budget (spent, waiting, remaining), the policy limits, your own agent limits and totals, and your requests waiting for human approval.",
     inputSchema: {},
   },
   async () => reply(await call("GET", "/api/status")),

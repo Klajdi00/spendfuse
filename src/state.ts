@@ -42,6 +42,14 @@ export interface RequestRecord {
   /** Why it stopped: a rule, a person, expiry or a failed payment. */
   denyReason: string | null;
   denyMessage: string | null;
+  /** Agent-claimed task or project tag. */
+  task: string | null;
+  /** First approvals so far, when two people must approve. */
+  votes: Array<{ by: string; at: string }>;
+  /** Who gave the final approval or the denial (null in older ledgers). */
+  decidedBy: string | null;
+  /** Why it waits for a person: above the approval line, or a first payment to a new address. */
+  pendingWhy: "above_approval_threshold" | "new_recipient" | null;
 }
 
 export interface ReplayState {
@@ -79,6 +87,10 @@ export function replay(entries: LedgerEntry[]): ReplayState {
           counted: false,
           denyReason: null,
           denyMessage: null,
+          task: typeof event.task === "string" ? event.task : null,
+          votes: [],
+          decidedBy: null,
+          pendingWhy: null,
         });
         break;
       case "payment_denied": {
@@ -96,12 +108,23 @@ export function replay(entries: LedgerEntry[]): ReplayState {
         if (r) {
           r.status = "pending";
           r.expiresAt = event.expiresAt;
+          r.pendingWhy = event.why ?? "above_approval_threshold";
         }
         break;
       }
       case "approval_approved": {
         const r = state.requests.get(event.id);
-        if (r) r.approvedAt = event.at;
+        if (r) {
+          r.approvedAt = event.at;
+          r.decidedBy = typeof event.by === "string" ? event.by : null;
+        }
+        break;
+      }
+      case "approval_vote": {
+        const r = state.requests.get(event.id);
+        if (r && r.status === "pending" && !r.votes.some((v) => v.by === event.by)) {
+          r.votes.push({ by: event.by, at: event.at });
+        }
         break;
       }
       case "approval_denied": {
@@ -111,6 +134,7 @@ export function replay(entries: LedgerEntry[]): ReplayState {
           r.denyReason = "approval_denied";
           r.denyMessage = "A person denied this request.";
           r.decidedAt = event.at;
+          r.decidedBy = typeof event.by === "string" ? event.by : null;
         }
         break;
       }
@@ -184,6 +208,49 @@ export function pendingOn(state: ReplayState, day: string): bigint {
     if (r.status === "pending" && dayOf(r.requestedAt) === day) total += r.amount;
   }
   return total;
+}
+
+/** Money that left or may have left (see spentOn) plus money waiting for approval. */
+function committedAmount(r: RequestRecord): bigint {
+  if (r.status === "settled" || (r.status === "failed" && r.counted) || r.status === "pending") {
+    return r.amount;
+  }
+  return 0n;
+}
+
+/** Settled + waiting today for the requests that match. */
+export function committedOn(
+  state: ReplayState,
+  day: string,
+  match: (r: RequestRecord) => boolean,
+): bigint {
+  let total = 0n;
+  for (const r of state.requests.values()) {
+    if (dayOf(r.requestedAt) === day && match(r)) total += committedAmount(r);
+  }
+  return total;
+}
+
+/** Settled + waiting for requests made after `sinceIso` (a rolling window). */
+export function committedSince(
+  state: ReplayState,
+  sinceIso: string,
+  match: (r: RequestRecord) => boolean = () => true,
+): bigint {
+  let total = 0n;
+  for (const r of state.requests.values()) {
+    if (r.requestedAt > sinceIso && match(r)) total += committedAmount(r);
+  }
+  return total;
+}
+
+/** True when no payment to this address ever settled. */
+export function neverPaid(state: ReplayState, address: string): boolean {
+  const lower = address.toLowerCase();
+  for (const r of state.requests.values()) {
+    if (r.status === "settled" && r.to.toLowerCase() === lower) return false;
+  }
+  return true;
 }
 
 /** Pending requests whose approval window has closed, oldest first. */
