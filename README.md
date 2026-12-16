@@ -66,7 +66,7 @@ Open **http://127.0.0.1:3300/**, paste the admin token, and you are in the
 console.
 
 ```bash
-npm test          # 102 Vitest tests: money, policy, ledger, engine, x402, HTTP API, config, network guard
+npm test          # 128 Vitest tests: money, policy, ledger, engine, x402, HTTP API, config, network guard, teams, rules, finance, notifications
 npm run typecheck
 node scripts/mcp-smoke.mjs        # with the guard running: a real MCP client end to end
 
@@ -333,14 +333,26 @@ order:
 1. **Kill switch on** → denied (`kill_switch`).
 2. **Recipient on the deny list** → denied (`recipient_denied`).
 3. **Allowlist non-empty and recipient not on it** → denied (`recipient_not_allowed`).
-4. **Amount > `perTransactionMax`** → denied (`over_per_transaction_cap`).
-5. **Settled today + waiting today + amount > `dailyMax`** → denied (`over_daily_cap`).
-   Pending approvals reserve their share of the day until approved, denied or expired.
-6. **Amount > `approvalAbove`** → waits for a person (`pending`).
-7. Otherwise → paid (`settled`).
+4. **Amount > `perTransactionMax`** → denied (`over_per_transaction_cap`); then
+   the agent's own and the vendor's per-payment limits, if set
+   (`over_agent_per_transaction_cap`, `over_vendor_per_transaction_cap`).
+5. **Settled today + waiting today + amount > `dailyMax`** → denied (`over_daily_cap`);
+   then the agent's and the vendor's daily limits, if set (`over_agent_daily_cap`,
+   `over_vendor_daily_cap`). Pending approvals reserve their share of the day
+   until approved, denied or expired.
+6. **Last 60 minutes + amount > `hourlyMax`**, then the agent's `hourlyMax`, if
+   set → denied (`over_hourly_cap`, `over_agent_hourly_cap`).
+7. **Amount > `approvalAbove`** (or the agent's own `approvalAbove`) → waits
+   for a person (`pending`). Above `twoApproversAbove`, two different
+   people must approve.
+8. **`newRecipientApproval` on and this address was never paid** → waits for
+   a person (`pending`, `pendingWhy: "new_recipient"`).
+9. Otherwise → paid (`settled`).
 
-Hard caps (1–5) are never overridable. A human approval only resolves
-step 6. "Today" is the UTC day of the request.
+Hard caps (1–6) are never overridable. A human approval only resolves
+steps 7–8. "Today" is the UTC day of the request. Every optional rule
+(agents, vendors, hourly, new recipients, two people) is off unless the
+policy sets it, so an older policy file decides exactly as before.
 
 For x402, a host outside a non-empty `allowHosts`, or on a private network
 in live mode, never reaches these steps: it is refused before any contact
@@ -381,14 +393,119 @@ the ledger.
   `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`, chainId `8453`, network
   `base`, explorer `https://basescan.org/tx/`.
 
+## Teams, rules and finance (optional)
+
+Everything in this section is off until you set it. An older `policy.json`
+and an older ledger keep working unchanged.
+
+### Several agents and several people
+
+Give each agent and each person their own token, so the ledger says who
+asked and who approved:
+
+```bash
+FUSE_AGENT_TOKENS="research=<long random token>,buyer=<another one>"
+FUSE_ADMIN_TOKENS="alice=<long random token>,bob=<another one>"
+```
+
+- Who is calling comes from the token, never from the request.
+- An agent only sees its own requests (`/api/status`, `/api/payments/:id`,
+  `/api/x402/result/:id`), plus its own limits and totals in `status.agent`.
+- Approvals, denials and the kill switch record the person's name (`by`).
+- The single `FUSE_AGENT_TOKEN` / `FUSE_ADMIN_TOKEN` still work: they act as
+  `agent` and `admin`.
+
+### More rules in `policy.json`
+
+```json
+{
+  "hourlyMax": "10",
+  "newRecipientApproval": true,
+  "twoApproversAbove": "4",
+  "agents": {
+    "research": { "perTransactionMax": "1", "dailyMax": "5", "hourlyMax": "2", "approvalAbove": "0.5" }
+  },
+  "vendors": {
+    "api.example.com": { "name": "Example data", "dailyMax": "3" },
+    "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed": { "name": "GPU rental", "perTransactionMax": "4" }
+  },
+  "alerts": { "dailyPercent": [50, 80, 100], "hourlyAbove": "5" }
+}
+```
+
+(Add these next to the settings shown above.)
+
+- `agents`: limits for one agent, by the name in `FUSE_AGENT_TOKENS`. They
+  can only be stricter than the global limits; an agent without an entry
+  gets the global limits.
+- `vendors`: limits per vendor. A vendor is a wallet address (the recipient
+  of a transfer, or the `payTo` of an x402 payment) or a web host (the site
+  an x402 payment buys from). `name` is shown in messages, receipts and
+  reports.
+- `hourlyMax`: most that may leave in any 60 minutes (settled + waiting).
+- `newRecipientApproval`: the first payment to an address that was never
+  paid waits for a person.
+- `twoApproversAbove`: above this amount two different people must approve
+  (it needs at least two named people in `FUSE_ADMIN_TOKENS`). The first
+  approval is recorded as an `approval_vote`; one person can deny alone.
+- `alerts`: send a notification when today's spending reaches these
+  percentages of `dailyMax`, or when the last hour goes above `hourlyAbove`.
+
+**Vault mode:** these extra rules are enforced by the guard, not by the
+`SpendVault` contract, which still enforces only the global caps, lists and
+pause. With two-person approval, the console only offers the owner's wallet
+signature after a first person approved, and that signature counts as the
+second approval. The owner can still call `ownerPay` directly with their own
+key, so for a guarantee on-chain make the vault owner a multisig.
+
+### Notifications (Slack, Teams, any webhook)
+
+```bash
+FUSE_NOTIFY_URL="https://hooks.slack.com/services/…"   # your incoming webhook
+FUSE_NOTIFY_FORMAT=slack                               # slack | teams | json
+FUSE_PUBLIC_URL="https://spendfuse.example.com/"       # optional: link to the console
+```
+
+The guard posts a message when a payment waits for approval (and after a
+first approval of two), when a payment is denied, when an approved payment
+fails, on the daily and hourly alerts, and when the kill switch changes.
+Messages tell; they never approve: deciding happens in the console with an
+admin token, so it works from a phone browser too. Sending never delays or
+fails a payment. The agent's own words are shown as such and escaped, and
+no token is ever included. Slack's incoming webhooks take this format; for
+Teams, the `teams` format sends the same `{ "text": … }` body, which classic
+incoming webhooks accept (Teams Workflows webhooks may need the `json`
+format and a flow that reads it; not tested against a real Teams tenant).
+
+### Receipts, exports and the monthly report
+
+- **Task tag:** an agent can add `task` (80 characters at most, e.g. a ticket
+  number) to a payment or an x402 fetch. It is shown to approvers and in
+  exports, labelled as agent-claimed.
+- **Receipt:** `GET /api/admin/receipts/:id` for a settled payment (the
+  console's *Receipt* link opens a printable page).
+- **CSV export:** `GET /api/admin/export?style=generic|xero|quickbooks&from=YYYY-MM-DD&to=YYYY-MM-DD`.
+  `generic` lists every request with its status; `xero` (Date, Amount,
+  Payee, Description, Reference) and `quickbooks` (Date, Description,
+  Amount) list only real settled payments, as negative amounts, for a bank
+  statement import. Dates are UTC days, written YYYY-MM-DD: pick that date
+  format when importing. Cells are formula-safe (text an agent wrote cannot
+  run as a spreadsheet formula). The column layouts follow the tools'
+  published simple CSV formats but have not been tested against a live Xero
+  or QuickBooks account.
+- **Monthly report:** `GET /api/admin/report?month=YYYY-MM`: totals, by
+  agent, by vendor, by day, and denials by rule. Simulated payments are
+  counted apart.
+
 ## Simulation vs live
 
 - **Simulation (default):** no `FUSE_PRIVATE_KEY` set → transfers, EIP-3009
   signatures and settlement hashes are simulated. Nothing real moves. The
   console shows a SIMULATION badge and strip.
 - **Live:** set `FUSE_PRIVATE_KEY` (the guard's own wallet, 0x + 64 hex) and
-  real tokens `FUSE_AGENT_TOKEN` and `FUSE_ADMIN_TOKEN` (≥ 16 characters,
-  different, both required). Transfers: the guard sends
+  real tokens `FUSE_AGENT_TOKEN` and `FUSE_ADMIN_TOKEN`, or named ones in
+  `FUSE_AGENT_TOKENS` and `FUSE_ADMIN_TOKENS` (≥ 16 characters, all
+  different, at least one of each). Transfers: the guard sends
   `transfer(recipient, amount)` on the policy's chain with its own key and
   waits for confirmation. x402: it signs a real EIP-712
   `TransferWithAuthorization` from that same key (the facilitator pays the
@@ -412,8 +529,14 @@ float in it.
 | `FUSE_RPC_URL` | chain default | Optional RPC in live mode |
 | `FUSE_VAULT_ADDRESS` | unset | SpendVault contract address; set = vault mode (on-chain limits) |
 | `FUSE_VAULT_OWNER_KEY` | unset | Vault mode, optional demo convenience: owner key so the guard itself can pay approvals above the line (`ownerPay`). Normally approvals are signed by the owner's wallet in the console and the guard holds no owner key |
-| `FUSE_AGENT_TOKEN` | dev default in simulation | Token the agent gets |
-| `FUSE_ADMIN_TOKEN` | dev default in simulation | Token for the console / approvals |
+| `FUSE_AGENT_TOKEN` | dev default in simulation | Token the agent gets (acts as agent `agent`) |
+| `FUSE_ADMIN_TOKEN` | dev default in simulation | Token for the console / approvals (acts as person `admin`) |
+| `FUSE_AGENT_TOKENS` | unset | Several named agents: `research=token,buyer=token` |
+| `FUSE_ADMIN_TOKENS` | unset | Several named people: `alice=token,bob=token` (two needed for `twoApproversAbove`) |
+| `FUSE_X402_ALLOW_PRIVATE` | `1` in simulation, `0` live | x402: may the guard fetch private and local network addresses |
+| `FUSE_NOTIFY_URL` | unset | Webhook for notifications (https; `http://localhost` in simulation only) |
+| `FUSE_NOTIFY_FORMAT` | `slack` | `slack`, `teams` or `json` |
+| `FUSE_PUBLIC_URL` | unset | The console's address, linked in notifications |
 | `FUSE_URL` (MCP) | `http://127.0.0.1:3300` | Guard address for `src/mcp.ts` |
 
 ## HTTP API
@@ -426,18 +549,23 @@ token only.
 | --- | --- | --- |
 | `GET /` | anyone | The console page (needs the admin token to show data) |
 | `GET /api/health` | anyone | `{ ok, mode }` |
-| `GET /api/status` | agent/admin | Freeze state, limits, spent/pending/remaining today, pending and recent requests; in vault mode `vaultAddress` and `vaultOwnerKey` (pending views carry `ownerPayData`) |
-| `POST /api/payments` | agent/admin | `{ id?, to, amount, reason? }` → a request view |
-| `GET /api/payments/:id` | agent/admin | One request |
-| `POST /api/x402/fetch` | agent/admin | `{ url, method?, body?, reason?, id? }` → `{ payment, http }` (see the x402 rail) |
-| `GET /api/x402/result/:id` | agent/admin | `{ payment, http }`: a settled x402 request and its stored answer |
+| `GET /api/status` | agent/admin | Freeze state, limits, spent/pending/remaining today, pending and recent requests; in vault mode `vaultAddress` and `vaultOwnerKey` (pending views carry `ownerPayData`). For an agent: only its own requests, and `agent` with its own limits and totals |
+| `POST /api/payments` | agent/admin | `{ id?, to, amount, reason?, task? }` → a request view |
+| `GET /api/payments/:id` | agent/admin | One request (an agent sees only its own) |
+| `POST /api/x402/fetch` | agent/admin | `{ url, method?, body?, reason?, task?, id? }` → `{ payment, http }` (see the x402 rail) |
+| `GET /api/x402/result/:id` | agent/admin | `{ payment, http }`: a settled x402 request and its stored answer (an agent sees only its own) |
 | `POST /api/admin/approvals/:id` | admin | `{ decision: "deny" }`, `{ decision: "approve" }` (guard's owner key or x402 completion) or, in vault mode, `{ decision: "approve", txHash }`: the owner's wallet already sent `SpendVault.ownerPay`, the guard verifies that transaction on-chain and records it (`422 tx_not_verified` if it is not this request's payment) |
 | `POST /api/admin/kill` | admin | `{ on: true \| false }` |
 | `GET /api/admin/ledger` | admin | `{ verify, entries }`: the full hash-chained log |
+| `GET /api/admin/receipts/:id` | admin | A receipt for a settled payment (`409 not_settled` otherwise) |
+| `GET /api/admin/export` | admin | CSV: `?style=generic\|xero\|quickbooks&from=YYYY-MM-DD&to=YYYY-MM-DD` |
+| `GET /api/admin/report` | admin | `?month=YYYY-MM`: totals by agent, vendor, day and denial rule |
 
 Errors are `{ error, message }`: `400` invalid request, `401` missing/wrong
-token, `403` wrong role, `404` unknown id/route, `409` not pending / id
-reused / frozen, `422` x402 payment option this guard cannot pay, `502` the
+token, `403` wrong role or an x402 host that is not allowed
+(`host_not_allowed`), `404` unknown id/route (or another agent's request),
+`409` not pending / id reused / frozen / already approved by you / no
+receipt yet, `422` x402 payment option this guard cannot pay, `502` the
 resource could not be reached.
 
 ## Security model (what it protects against, and what it doesn't)
@@ -465,6 +593,11 @@ authorization is a bearer cheque for the exact amount, payTo and time window
 signed; if the network fails after it was sent, the payment may still settle
 (recorded as failed and counted against the daily cap).
 
+**Team rules are enforced by the guard:** per-agent and per-vendor limits,
+the hourly limit, new-recipient approval and two-person approval live in the
+guard, not on-chain. Each admin token is a full approver: protect them like
+keys. Notifications only inform; they never approve.
+
 **On-chain enforcement (vault mode):** set `FUSE_VAULT_ADDRESS` and the hard
 limits are enforced by the `SpendVault` contract itself, so a compromised
 guard process or a leaked operator key cannot exceed them, pause the vault
@@ -478,9 +611,11 @@ trusted root; the operator key alone is not.
 - [x] **On-chain enforced limits**: the `SpendVault` contract (per-payment cap, daily cap, lists, pause, owner approvals) used by the guard in vault mode, with owner approvals signed by the owner's wallet
 - [x] **Owner approvals signed by the human's own wallet in the console**: the guard prepares `ownerPay` calldata, the wallet sends it, the guard verifies the transaction on-chain; no owner key in the guard
 - [ ] x402 paid from a smart account / vault (ERC-1271 / ERC-4337 session keys), so x402 works in vault mode too
-- [ ] Webhooks / Telegram approval buttons (Approve / Deny on the phone)
-- [ ] Per-agent budgets and several agents, each with its own token and limits
-- [ ] Human approval for new recipients (not a hard deny)
+- [x] Several named agents and people, each with its own token; per-agent and per-vendor limits; hourly limit
+- [x] Human approval for new recipients; two-person approval above a line
+- [x] Notifications to Slack / Teams / any webhook; receipts, CSV export (generic, Xero, QuickBooks layouts) and a monthly report
+- [ ] Approve / Deny buttons inside Slack or Teams (needs a Slack/Teams app and a public address), company login (SSO)
+- [ ] Card payments (Stripe Issuing virtual cards) under the same policy: see [docs/ROADMAP.md](docs/ROADMAP.md)
 - [ ] x402 v1 servers, `upto` scheme, Permit2 options (today: v2 exact EIP-3009 only)
 - [ ] Ledger anchoring (latest hash posted on-chain or notarised) and export to SIEM
 - [ ] Hosted version with a team console (paid plan)

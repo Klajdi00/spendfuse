@@ -171,11 +171,9 @@ export function createGuardServer(config: Config): GuardServer {
     }
     if (method === "GET" && path === "/api/status") {
       const caller = requireRole(req, config, ["agent", "admin"]);
-      sendJson(
-        res,
-        200,
-        await engine.status(caller.role === "agent" ? { agent: caller.name } : {}),
-      );
+      const status = await engine.status(caller.role === "agent" ? { agent: caller.name } : {});
+      // Who is looking: lets the console say "you approved, waiting for a second person".
+      sendJson(res, 200, { ...status, viewer: { role: caller.role, name: caller.name } });
       return;
     }
     if (method === "POST" && path === "/api/payments") {
@@ -282,7 +280,8 @@ export function createGuardServer(config: Config): GuardServer {
       if (typeof on !== "boolean") {
         throw new GuardError("invalid_request", "on must be true or false.");
       }
-      sendJson(res, 200, await engine.setFreeze(on, caller.name));
+      const frozenStatus = await engine.setFreeze(on, caller.name);
+      sendJson(res, 200, { ...frozenStatus, viewer: { role: caller.role, name: caller.name } });
       return;
     }
     const receiptMatch = /^\/api\/admin\/receipts\/([^/]+)$/.exec(path);
