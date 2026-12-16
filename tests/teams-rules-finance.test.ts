@@ -592,3 +592,76 @@ describe("finance helpers", () => {
     expect(xero.trim().split("\r\n")).toHaveLength(1);
   });
 });
+
+// ------------------------------------------------------- review hardening --
+
+describe("hardening from review", () => {
+  it("an agent cannot read another agent's request by reusing its id", async () => {
+    const mock = await startMockX402({ price: "500000", payTo: SHOP, asset: ASSET, network: "eip155:84532" });
+    cleanups.push(() => mock.close());
+    const { engine } = setup();
+    await engine.requestPayment({ id: "shared-1", to: SHOP, amount: "1", agent: "buyer" } as never);
+    await engine.requestX402({ id: "shared-2", url: mock.url, agent: "buyer" } as never);
+    await expect(
+      engine.requestPayment({ id: "shared-1", to: SHOP, amount: "1", agent: "research" } as never),
+    ).rejects.toMatchObject({ code: "id_reused", status: 409 });
+    await expect(
+      engine.requestX402({ id: "shared-2", url: mock.url, agent: "research" } as never),
+    ).rejects.toMatchObject({ code: "id_reused", status: 409 });
+    // The same agent repeating its own request gets it back (idempotent).
+    const again = await engine.requestX402({ id: "shared-2", url: mock.url, agent: "buyer" } as never);
+    expect(again.payment?.status).toBe("settled");
+    expect(again.http?.status).toBe(200);
+  });
+
+  it("a host vendor limit counts payments reached through a redirect", async () => {
+    const mock = await startMockX402({ price: "500000", payTo: SHOP, asset: ASSET, network: "eip155:84532" });
+    cleanups.push(() => mock.close());
+    // The agent asks for "localhost"; it redirects to the paid resource on 127.0.0.1.
+    const start = createServer((_req, res) => {
+      res.writeHead(307, { Location: mock.url });
+      res.end();
+    });
+    await new Promise<void>((resolve) => start.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>((resolve) => start.close(() => resolve())));
+    const entry = `http://localhost:${(start.address() as AddressInfo).port}/start`;
+    const { engine, ledgerFile } = setup({ vendors: { "127.0.0.1": { name: "Data shop", dailyMax: "0.7" } } });
+    const first = await engine.requestX402({ url: entry, agent: "agent" });
+    expect(first.payment?.status).toBe("settled");
+    const second = await engine.requestX402({ url: entry, agent: "agent" });
+    expect(second.payment).toMatchObject({ status: "denied", denyReason: "over_vendor_daily_cap" });
+    const state = replay(readLedger(ledgerFile));
+    expect(state.requests.get(first.payment!.id)?.payHost).toBe("127.0.0.1");
+    const report = monthlyReport(parsePolicy(rawPolicy({ vendors: { "127.0.0.1": { name: "Data shop" } } })), state, "2026-12");
+    expect(report.byVendor.map((v: { vendor: string }) => v.vendor)).toEqual(["Data shop"]);
+  });
+
+  it("old x402 ledger entries (no payHost) use the URL's host", () => {
+    const event = {
+      type: "payment_requested",
+      id: "old-x402",
+      at: "2026-12-15T10:00:00.000Z",
+      agent: "agent",
+      to: SHOP,
+      amount: "500000",
+      reason: "x402: old",
+      x402: { url: "https://API.example.com/data", method: "GET" },
+    } as LedgerEvent;
+    const state = replay([{ seq: 1, prev: GENESIS, event, hash: hashEntry(1, GENESIS, event) }]);
+    expect(state.requests.get("old-x402")?.payHost).toBe("api.example.com");
+  });
+
+  it("refuses two people whose names differ only by case", () => {
+    expect(() => parseNamedTokens("alice=aaaaaaaaaaaaaaaa1,Alice=bbbbbbbbbbbbbbbb2", "FUSE_ADMIN_TOKENS")).toThrow(/twice/);
+  });
+
+  it("never prints the webhook address when a notification fails", async () => {
+    const logs: string[] = [];
+    const url = "http://127.0.0.1:1/secret-hook-path";
+    const notifier = new Notifier({ url, format: "json", log: (m) => logs.push(m), timeoutMs: 2000 });
+    notifier.send({ kind: "kill_switch", text: "test" });
+    await notifier.idle();
+    expect(notifier.failed).toBe(1);
+    expect(logs.join("\n")).not.toContain("secret-hook-path");
+  });
+});

@@ -23,7 +23,7 @@ function hostOf(url: string | null): string | null {
 
 /** The vendor's display name: a policy vendor label (host first for x402), else the address. */
 export function vendorName(policy: Policy, r: RequestRecord): string {
-  const host = hostOf(r.url);
+  const host = r.payHost ?? hostOf(r.url);
   const byHost = host ? policy.vendors.find((v) => v.kind === "host" && v.key === host) : undefined;
   const byAddress = policy.vendors.find((v) => v.kind === "address" && v.key === r.to.toLowerCase());
   return byHost?.label ?? byAddress?.label ?? host ?? r.to;

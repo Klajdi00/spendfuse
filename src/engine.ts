@@ -409,7 +409,7 @@ export class GuardEngine {
         today: committedOn(state, day, (r) =>
           rule.kind === "address"
             ? r.to.toLowerCase() === rule.key
-            : r.url !== null && hostOf(r.url) === rule.key,
+            : r.payHost !== null && r.payHost === rule.key,
         ),
       }));
     return {
@@ -1066,7 +1066,8 @@ export class GuardEngine {
       if (existing) return this.replayX402(existing, { agent, target });
 
       // allowHosts was already enforced on every hop before the guard got here.
-      const ctx = this.contextFor(state, at, agent, payTo, hostOf(first.url || target.url));
+      const payHost = hostOf(first.url || target.url);
+      const ctx = this.contextFor(state, at, agent, payTo, payHost);
       const decision: Decision = evaluatePayment(this.policy, payTo, amount, ctx);
       const meta: X402RequestMeta = {
         url: target.url,
@@ -1082,6 +1083,7 @@ export class GuardEngine {
         amount: amount.toString(),
         reason,
         x402: meta,
+        ...(payHost ? { payHost } : {}),
         ...(task !== null ? { task } : {}),
       };
 
@@ -1176,6 +1178,12 @@ export class GuardEngine {
       if (res.url && !this.hostAllowed(res.url)) {
         throw new X402PaymentError(
           `Payments to ${hostOf(res.url)} are not allowed by the policy's allowHosts. Nothing was paid.`,
+          false,
+        );
+      }
+      if (record.payHost && hostOf(res.url || meta.url) !== record.payHost) {
+        throw new X402PaymentError(
+          `The payment request now comes from another site (${hostOf(res.url || meta.url)}, approved: ${record.payHost}). Nothing was paid; ask the agent to request again.`,
           false,
         );
       }

@@ -141,7 +141,8 @@ export class Notifier {
       } catch (error) {
         this.failed += 1;
         this.log(
-          `[spendfuse] notification not delivered (${notice.kind}): ${error instanceof Error ? error.message : String(error)}`,
+          // The webhook address is a secret (it lets anyone post): never print it.
+          `[spendfuse] notification not delivered (${notice.kind}): ${(error instanceof Error ? error.message : String(error)).split(this.url).join("[webhook]")}`,
         );
       } finally {
         this.pendingCount -= 1;

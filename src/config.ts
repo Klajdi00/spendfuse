@@ -59,7 +59,10 @@ export function parseNamedTokens(raw: string | undefined, variable: string): Nam
         `${variable} must look like name=token,name2=token2 (names: 1 to 32 letters, digits, - or _; "console" is reserved).`,
       );
     }
-    if (out.some((t) => t.name === name)) throw new Error(`${variable} names ${name} twice.`);
+    // Names differing only by case would look like two people: refuse them.
+    if (out.some((t) => t.name.toLowerCase() === name.toLowerCase())) {
+      throw new Error(`${variable} names ${name} twice (names are compared without case).`);
+    }
     out.push({ name, token });
   }
   return out;
@@ -149,10 +152,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   let adminToken = env.FUSE_ADMIN_TOKEN?.trim() || "";
   const agents = parseNamedTokens(env.FUSE_AGENT_TOKENS, "FUSE_AGENT_TOKENS");
   const admins = parseNamedTokens(env.FUSE_ADMIN_TOKENS, "FUSE_ADMIN_TOKENS");
-  if (agents.some((a) => a.name === "agent") && agentToken) {
+  if (agents.some((a) => a.name.toLowerCase() === "agent") && agentToken) {
     throw new Error('FUSE_AGENT_TOKENS cannot name an agent "agent" while FUSE_AGENT_TOKEN is set: that name is taken by it.');
   }
-  if (admins.some((a) => a.name === "admin") && adminToken) {
+  if (admins.some((a) => a.name.toLowerCase() === "admin") && adminToken) {
     throw new Error('FUSE_ADMIN_TOKENS cannot name a person "admin" while FUSE_ADMIN_TOKEN is set: that name is taken by it.');
   }
   if (live) {

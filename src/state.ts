@@ -16,6 +16,14 @@ export type ViewStatus = "pending" | "settled" | "failed" | "denied" | "expired"
 
 export type Rail = "transfer" | "x402";
 
+function hostnameOf(url: string): string | null {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 export interface RequestRecord {
   id: string;
   agent: string;
@@ -25,6 +33,8 @@ export interface RequestRecord {
   url: string | null;
   /** For x402: what to re-fetch after an approval and for the stored result. */
   x402: X402RequestMeta | null;
+  /** For x402: the host that asked for the payment (after redirects). The vendor, for limits and reports. */
+  payHost: string | null;
   to: string;
   /** Base units. */
   amount: bigint;
@@ -73,6 +83,7 @@ export function replay(entries: LedgerEntry[]): ReplayState {
           rail: event.x402 ? "x402" : "transfer",
           url: event.x402 ? event.x402.url : null,
           x402: event.x402 ?? null,
+          payHost: event.x402 ? (event.payHost ?? hostnameOf(event.x402.url)) : null,
           to: event.to,
           amount: BigInt(event.amount),
           reason: event.reason,

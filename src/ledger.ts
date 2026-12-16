@@ -26,6 +26,12 @@ export type LedgerEvent =
       reason: string;
       /** Present for an x402 (HTTP 402) payment: the resource that was asked for. */
       x402?: X402RequestMeta;
+      /**
+       * x402 only: the host that sent the payment request, after any
+       * redirects. Vendor limits and reports use it. Older entries lack it:
+       * the host of x402.url is used instead.
+       */
+      payHost?: string;
       /** A task or project tag the agent gave. Agent-claimed: not verified. */
       task?: string;
     }
